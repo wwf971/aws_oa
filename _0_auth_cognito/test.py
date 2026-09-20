@@ -15,7 +15,7 @@ from boto3.dynamodb.conditions import Key
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from aws_utils import TestFail, check, check_count, step, timestamp_make
+from aws_utils import TestFail, check, check_count, id_generate, step, timestamp_make
 from ensure_cognito import (
     app_clients_ensure,
     cognito_client_make,
@@ -32,7 +32,6 @@ from ensure_user_table import (
     AUTH_SYSTEM_SCRIPT,
     GSI_AUTH_ID,
     dynamodb_resource_make,
-    user_id_generate,
     user_table_ensure,
 )
 
@@ -131,7 +130,7 @@ def test_user_table(config, prefix_temp):
         is_created = True
         user_table_ensure(dynamodb, table_name)
         table = dynamodb.Table(table_name)
-        user_id = user_id_generate()
+        user_id = id_generate()
         auth_id = f"{AUTH_SYSTEM_COGNITO}#test-{prefix_temp}"
         table.put_item(
             Item={

@@ -28,8 +28,6 @@
 import argparse
 import json
 import re
-import secrets
-import string
 import sys
 import time
 from pathlib import Path
@@ -42,6 +40,7 @@ from aws_utils import (
     TestFail,
     check,
     check_count,
+    id_generate,
     lambda_delete,
     lambda_role_delete,
     step,
@@ -747,8 +746,8 @@ def lambda_api_call(lambda_client, function_name, claims, method, path, body=Non
 
 
 def id_make():
-    chars = string.digits + string.ascii_lowercase
-    return "".join(secrets.choice(chars) for _ in range(16))
+    """a fake obj id: obj ids are plain references here, not validated."""
+    return id_generate()
 
 
 def args_parse():

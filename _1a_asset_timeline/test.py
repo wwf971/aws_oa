@@ -39,8 +39,6 @@
 
 import argparse
 import json
-import secrets
-import string
 import sys
 import time
 from pathlib import Path
@@ -52,9 +50,11 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from aws_utils import (
+    PATH_ID_UTIL,
     TestFail,
     check,
     check_count,
+    id_generate,
     lambda_delete,
     lambda_function_ensure,
     lambda_role_delete,
@@ -833,7 +833,7 @@ def asset_temp_lambda_ensure(lambda_client, iam, names, config, region, account_
         config["asset_timeline"]["lambda"],
         role_arn,
         env,
-        lambda_zip_build(DIR_ASSET_BACKEND),
+        lambda_zip_build(DIR_ASSET_BACKEND, [PATH_ID_UTIL]),
     )
 
 
@@ -896,8 +896,9 @@ def lambda_api_call(lambda_client, function_name, claims, method, path, body=Non
 
 
 def asset_id_make():
-    chars = string.digits + string.ascii_lowercase
-    return "".join(secrets.choice(chars) for _ in range(16))
+    """a fake asset id: asset ids are plain references here, not validated
+    against the asset service."""
+    return id_generate()
 
 
 def args_parse():

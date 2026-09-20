@@ -21,6 +21,7 @@ What is inside (by topic, one module each):
 |---|---|---|
 | layered config | `config_load(dir_sub)`, `config_gen_load(dir_sub)`, `config_gen_save(dir_sub, ...)`, `dict_update_deep`, `aws_client_make` | sub-projects wrap these in their own `config_gen.py`, binding `dir_sub` to their folder |
 | dynamodb | `table_ensure` (create if missing, add missing gsi), `table_delete` | |
+| id issuing | `id_generate(length=16)` (random 0-9a-z id per `id-format.md`), `ID_LENGTH`, `ID_CHARS`, `PATH_ID_UTIL` | the one place ids are issued; see below for lambda backends |
 | lambda | `lambda_zip_build`, `lambda_role_ensure` (trust policy fixed, caller passes the permission policy), `lambda_function_ensure`, `lambda_invoke_permission_ensure`, `lambda_delete`, `lambda_role_delete` | |
 | http api | `http_api_ensure/find/delete`, `jwt_authorizer_ensure`, `lambda_integration_ensure`, `api_route_ensure`, `api_stage_ensure` | api gateway http api with cognito jwt authorizer |
 | s3 | `bucket_ensure` (private, versioning off), `bucket_objects_delete`, `bucket_delete` | |
@@ -28,7 +29,9 @@ What is inside (by topic, one module each):
 
 What stays inside a sub-project: everything carrying its own semantics — table schemas, role permission policies, lambda env, resource names — written as small wrappers calling the shared functions (see `_1a_asset_timeline/ensure_architect.py` as the reference shape).
 
-One deliberate exception: `_2_local_es/config.py` does not delegate to `/aws_utils/`, because `deploy_to_raspi.sh` copies that single file to the home server where the package does not exist. Leave it self-contained.
+Lambda backends can not import the `aws_utils` package (the deployment zip only contains the backend folder), but they still must not duplicate shared logic that has a standalone module: the ensure script zips that module's file into the deployment zip at the top level (`lambda_zip_build(dir_backend, [PATH_ID_UTIL, ...])`), and the backend imports it as a top level module (`from id_util import id_generate`). This is how every lambda that issues random ids shares the id logic of `id_util.py`.
+
+Two deliberate exceptions: `_2_local_es/config.py` does not delegate to `/aws_utils/`, because `deploy_to_raspi.sh` copies that single file to the home server where the package does not exist; and `_2_local_es/es_client.py` keeps its own tiny `id_random`, so the library stays usable by consumers that do not zip `id_util.py` in. Leave both self-contained.
 
 ## IAM Propagation
 

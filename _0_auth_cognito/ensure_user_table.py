@@ -7,8 +7,6 @@
 # has its own prefix). other services find this table name via config_gen.yaml.
 # run ensure_cognito.py first: this script reads user pool id from config_gen.yaml.
 
-import secrets
-import string
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +16,7 @@ from boto3.dynamodb.conditions import Key
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from aws_utils import table_ensure
+from aws_utils import id_generate, table_ensure
 from ensure_cognito import (
     cognito_client_make,
     config_gen_load,
@@ -27,17 +25,11 @@ from ensure_cognito import (
 )
 
 GSI_AUTH_ID = "gsi_auth_id"
-USER_ID_LENGTH = 16
-USER_ID_CHARS = string.digits + string.ascii_lowercase
 
 # auth_system_type value of the special row marking a script-created user.
 # that row has no user_id_from_auth, so its auth_id is just "script".
 AUTH_SYSTEM_SCRIPT = "script"
 AUTH_SYSTEM_COGNITO = "cognito"
-
-
-def user_id_generate():
-    return "".join(secrets.choice(USER_ID_CHARS) for _ in range(USER_ID_LENGTH))
 
 
 def dynamodb_resource_make(config):
@@ -101,7 +93,7 @@ def user_mapping_ensure(table, pool_id, cognito, user_config):
         print(f"user {username}: mapping ok (user_id {user_id})")
         return user_id
 
-    user_id = user_id_generate()
+    user_id = id_generate()
     created_at = datetime.now(timezone.utc).isoformat()
     # special row: this user originates from this script (AdminCreateUser),
     # not from any auth service, so there is no user_id_from_auth.

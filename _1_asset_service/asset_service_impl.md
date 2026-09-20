@@ -116,7 +116,7 @@ gsi_asset_id   PK asset_id, projection KEYS_ONLY
 
 ### lambda `{prefix}-asset-api`
 
-- runtime python 3.12, single source folder `backend/` zipped by `ensure_architect.py` (boto3 comes with the runtime, no packaging of deps).
+- runtime python 3.12, source folder `backend/` zipped by `ensure_architect.py` together with the shared `/aws_utils/id_util.py` (id issuing; boto3 comes with the runtime, no packaging of deps).
 - env vars: asset bucket name, asset-node table name, user table name, and (when `_1a_asset_timeline` has been ensured) the timeline-asset table name from that service's `config_gen.yaml`.
 - role `{prefix}-asset-api-role` allows: cloudwatch logs; Query on user table gsi; Query/Get/Put/Update/BatchWrite on asset-node table; Query/Delete on the timeline-asset table of `_1a_asset_timeline` (so asset delete can remove collect entries in the same dynamodb transaction); Get/Put/Delete/List on the asset bucket.
 

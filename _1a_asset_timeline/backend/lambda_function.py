@@ -27,22 +27,21 @@
 import base64
 import json
 import os
-import secrets
-import string
 import time
 
 import boto3
 from boto3.dynamodb.conditions import Key
 from decimal import Decimal
 
+# shared id issuing of /aws_utils/, zipped in at the top level by the ensure
+# script (lambda_zip_build path_list_extra)
+from id_util import id_generate
+
 TABLE_TIMELINE = os.environ["TABLE_TIMELINE"]
 TABLE_TIMELINE_ASSET = os.environ["TABLE_TIMELINE_ASSET"]
 TABLE_USER = os.environ["TABLE_USER"]
 GROUP_ACCESS = os.environ["GROUP_ACCESS"]
 GROUP_ADMIN = os.environ["GROUP_ADMIN"]
-
-ID_LENGTH = 16
-ID_CHARS = string.digits + string.ascii_lowercase
 
 # sort key of the timeline-asset table: zero-padded time stamp + '#' + asset id.
 # plain string order of the key equals time order, and the key stays unique
@@ -199,10 +198,6 @@ def user_id_resolve(sub):
 
 
 # ---------------------------------------------------------- values and helpers
-
-
-def id_generate():
-    return "".join(secrets.choice(ID_CHARS) for _ in range(ID_LENGTH))
 
 
 def time_key_build(time_stamp, asset_id):

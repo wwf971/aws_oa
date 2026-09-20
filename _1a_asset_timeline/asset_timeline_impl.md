@@ -110,7 +110,8 @@ _1a_asset_timeline/
   ensure_architect.py   ensure tables -> lambda role -> lambda -> http api;
                         --delete all (--assume-prefix) for removal
   test.py               see below
-  backend/              lambda source, zipped by the ensure script
+  backend/              lambda source, zipped by the ensure script together
+                        with the shared /aws_utils/id_util.py (id issuing)
 ```
 
 Generic ensure/delete logic (tables, role, lambda, http api, delete confirmation) lives in `/aws_utils/`; refer to `/doc/aws_oa_impl.md#shared-utilities-aws_utils`. This sub-project only defines its table schemas, role policy and lambda env.

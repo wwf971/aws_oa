@@ -52,13 +52,13 @@
 # es service of _2_local_es (one separate index per side). every write api
 # runs its index operation first and only touches dynamodb after the index
 # operation is confirmed, refer to the 'name index' comment block below.
-# es_client.py is the aws-side library of _2_local_es, packaged into this
-# lambda's zip by ensure_architect.py.
+# es_client.py (aws-side library of _2_local_es) and id_util.py (shared id
+# issuing of /aws_utils/) are packaged into this lambda's zip by
+# ensure_architect.py.
 
 import base64
 import json
 import os
-import secrets
 import string
 import time
 from decimal import Decimal
@@ -67,6 +67,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeSerializer
 from es_client import EsClient
+from id_util import id_generate
 
 TABLE_USER = os.environ["TABLE_USER"]
 GROUP_ACCESS = os.environ["GROUP_ACCESS"]
@@ -80,9 +81,6 @@ ES_REGION = os.environ["ES_REGION"]
 ES_RESULT_TIMEOUT_SEC = float(os.environ["ES_RESULT_TIMEOUT_SEC"])
 ES_RESULT_POLL_SEC = 0.25
 ES_INDEX_CONFIG_NAME = "char"
-
-ID_LENGTH = 16
-ID_CHARS = string.digits + string.ascii_lowercase
 
 # lexorank: order of the tags/types attached to one obj. plain string compare
 # of ranks gives the display order; ranks never end with '0', so a gap always
@@ -326,16 +324,12 @@ def user_id_resolve(sub):
 # ---------------------------------------------------------- values and helpers
 
 
-def id_generate():
-    return "".join(secrets.choice(ID_CHARS) for _ in range(ID_LENGTH))
-
-
 def now_ms():
     return int(time.time() * 1000)
 
 
 def time_key_build(time_stamp):
-    suffix = "".join(secrets.choice(ID_CHARS) for _ in range(TIME_KEY_RANDOM_LENGTH))
+    suffix = id_generate(TIME_KEY_RANDOM_LENGTH)
     return f"{time_stamp:0{TIME_KEY_DIGITS}d}#{suffix}"
 
 

@@ -121,6 +121,10 @@ attributes:
 
 Same two roles as the asset service, from cognito groups in the jwt: no access group -> rejected; with it -> guest (all GET apis); plus the admin group -> writes too. Group names are in local config. `user_id` is resolved from jwt `sub` via the user table of `_0_auth_cognito`. All data is scoped to the caller's `user_id` (including reads of obj partitions).
 
+## External Direct-Table Consumers
+
+The tab cloud backend (`/2025/tab-manage/tab-utils-mv3`) does not call the http api for its `tab` objects: its lambda reads/writes the tag entity, obj-tag, and obj-tag-history tables directly (item-level iam access), so attach entries join that project's own DynamoDB transactions (for example, permanently deleting a tab deletes its attach entries atomically). It follows this service's rules: the lexorank alphabet and the no-trailing-'0' rule, the timezone-minute time fields, and index-name-first tag creation over the `3_tag` index. Table names and the index name are read from `config_gen.yaml` here. Refer to that project's `backend/tab_cloud.md#tags`. Consequence for schema changes: the tables above are a shared contract, not private to this service's lambda.
+
 ## API
 
 All responses use `{code, data, message}`; code 0 = success, code < 0 = failure. Every `tag` path below also exists with `type` instead of `tag`. Time stamps are unix ms integers; `time_zone` parameters are signed minutes and optional (default 0).
@@ -157,7 +161,8 @@ _3_tag_and_type/
                         --delete all (--assume-prefix) for removal
   test.py               see below
   backend/              lambda source, zipped by the ensure script together
-                        with ../_2_local_es/es_client.py
+                        with ../_2_local_es/es_client.py and the shared
+                        /aws_utils/id_util.py (id issuing)
 ```
 
 Generic ensure/delete logic (tables, role, lambda, http api, delete confirmation) lives in `/aws_utils/`; refer to `/doc/aws_oa_impl.md#shared-utilities-aws_utils`. This sub-project only defines its table schemas, role policy, lambda env and its name indices.

@@ -29,6 +29,7 @@ DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
 from aws_utils import (
+    PATH_ID_UTIL,
     api_route_ensure,
     api_stage_ensure,
     delete_confirm,
@@ -311,7 +312,7 @@ def api_lambda_ensure(lambda_client, names, config, role_arn, es_gen, index_name
         config["tag_type"]["lambda"],
         role_arn,
         lambda_env_build(names, config, es_gen, index_names),
-        lambda_zip_build(DIR_BACKEND, [PATH_LOCAL_ES_CLIENT]),
+        lambda_zip_build(DIR_BACKEND, [PATH_LOCAL_ES_CLIENT, PATH_ID_UTIL]),
     )
 
 

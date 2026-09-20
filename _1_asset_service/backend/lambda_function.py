@@ -9,7 +9,6 @@
 import base64
 import json
 import os
-import secrets
 import string
 import zipfile
 from datetime import datetime, timezone
@@ -22,6 +21,10 @@ from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
+# shared id issuing of /aws_utils/, zipped in at the top level by the ensure
+# script (lambda_zip_build path_list_extra)
+from id_util import id_generate
+
 BUCKET_ASSET = os.environ["BUCKET_ASSET"]
 TABLE_ASSET_NODE = os.environ["TABLE_ASSET_NODE"]
 TABLE_USER = os.environ["TABLE_USER"]
@@ -32,8 +35,6 @@ GROUP_ADMIN = os.environ["GROUP_ADMIN"]
 
 FOLDER_MARKER = "__@@FOLDER@@__"
 PRESIGN_EXPIRE_SEC = 3600
-ID_LENGTH = 16
-ID_CHARS = string.digits + string.ascii_lowercase
 RANK_CHARS = string.digits + string.ascii_lowercase  # '0' < ... < 'z'
 # dynamodb TransactWriteItems hard limit; a delete that would exceed this
 # is refused before any write, so nothing is partially removed
@@ -172,10 +173,6 @@ def user_id_resolve(sub):
 
 
 # ------------------------------------------------------------------ tree data
-
-
-def id_generate():
-    return "".join(secrets.choice(ID_CHARS) for _ in range(ID_LENGTH))
 
 
 def nodes_all(user_id):
