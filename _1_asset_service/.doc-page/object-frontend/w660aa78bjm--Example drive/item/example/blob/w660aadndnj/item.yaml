@@ -1,0 +1,24 @@
+itemId: w660aadndnj
+name: ""
+lang: ""
+contentType: text/csv
+fileExt: csv
+owner:
+  ref: frontend:w660aa78bjm
+versionIdHead: w660aadmke6
+isDeleted: false
+isLocked: false
+timeCreated: 20261116_09520710+09
+versionList:
+  - versionId: w660aadmke6
+    versionIdPrevList: []
+    time: 20261116_09520710+09
+    note: blob of the frontend object Example drive
+    size: 54
+    hash: d7c2337c9158957be6666ea0e2c58608eccce054
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261116_09520710+09
+    versionId: w660aadmke6

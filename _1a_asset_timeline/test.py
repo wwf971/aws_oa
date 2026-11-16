@@ -83,7 +83,7 @@ ITEM_LIST = ["api", "backend"]
 ITEM_LIST_DEFAULT = ["backend"]
 
 DIR_SELF = Path(__file__).resolve().parent
-DIR_ASSET_SERVICE = DIR_SELF.parent / "_1_asset_service"
+DIR_ASSET_SERVICE = DIR_SELF.parent / "_1_asset_service" / "legacy"
 DIR_ASSET_BACKEND = DIR_ASSET_SERVICE / "backend"
 PATH_ASSET_CONFIG_GEN = DIR_ASSET_SERVICE / "config_gen.yaml"
 

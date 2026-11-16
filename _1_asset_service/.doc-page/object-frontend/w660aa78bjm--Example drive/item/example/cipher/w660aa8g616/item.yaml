@@ -1,0 +1,24 @@
+itemId: w660aa8g616
+name: ""
+lang: js
+contentType: text/javascript
+fileExt: js
+owner:
+  ref: frontend:w660aa78bjm
+versionIdHead: w660aa8g0lt
+isDeleted: false
+isLocked: false
+timeCreated: 20261116_09520696+09
+versionList:
+  - versionId: w660aa8g0lt
+    versionIdPrevList: []
+    time: 20261116_09520696+09
+    note: cipher of the frontend object Example drive
+    size: 6384
+    hash: 44cd01725b39efcc5af73f700b6780f323623902
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261116_09520696+09
+    versionId: w660aa8g0lt

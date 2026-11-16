@@ -1,174 +1,152 @@
-# build the frontend and upsert the result into the s3 web bucket:
-#   ensure the web bucket exists
-#   -> pnpm build (login + main targets)
-#   -> generate web-config.json (runtime config for the pages)
-#   -> upload new/changed files (local md5 vs s3 etag), with content-type
-#      and cache-control
-#   -> delete s3 keys that no longer exist locally (vite output file names
-#      contain content hashes, so stale hashed assets accumulate otherwise)
-#   -> cloudfront invalidation for changed/deleted paths
+# place the pages of the asset service in their buckets:
 #
-# the web bucket is created here if missing, so this script does not depend on
-# ensure_architect.py for uploading. the cloudfront invalidation step is
-# skipped (with a note) until ensure_architect.py has created the distribution.
+#   the share page   the page every share serves as its index.html: the doc
+#                    page share-page/ of this sub-project, built as one html
+#                    file, kept as template/index.html of the share bucket.
+#                    share/publish copies it into each share it publishes, so a
+#                    new one reaches the shares published from then on; a share
+#                    already published keeps the copy it got
+#   the site         one doc page built as one html file, index.html of the
+#                    site bucket, served by the site distribution (then an
+#                    invalidation, so the edges fetch it again)
+#
+# a doc page is built by the cli of react-doc (config share.frontend.react_doc_dir):
+#   node {react_doc_dir}/main/frontend/cli/doc-cli.js build {doc page dir} --out {scratch}/page.html
+# into a scratch folder outside this repository, removed afterwards.
+#
+# an object is written only when it changed (the md5 of the file against the
+# etag of the object), with its type and cache-control.
+#
+# the buckets and the site distribution are made by ensure_architect.py: run it first.
+#
+#   python3 ensure_frontend.py                          build share-page/ -> template/index.html
+#   python3 ensure_frontend.py --template-file x.html   place x.html as the share page instead
+#   python3 ensure_frontend.py --site <doc page dir>    build that doc page -> the site (only the site)
+#   python3 ensure_frontend.py --site-file x.html       place x.html as the site's index.html
 
+import argparse
 import hashlib
-import json
-import mimetypes
+import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+import tempfile
 from pathlib import Path
 
 DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
-from aws_utils import bucket_ensure
-from config_gen import (
-    aws_client_make,
-    cognito_gen_load,
-    config_gen_load,
-    config_load,
-    names_build,
-)
-DIR_FRONTEND = DIR_SELF / "frontend"
+from aws_utils import denied_report, invalidation_create, step_try
+from config_gen import aws_client_make, config_gen_load, config_load, names_build, react_doc_dir_get, CONFIG_GEN_KEY
 
-CACHE_CONTROL_NO_CACHE = "no-cache"
-CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable"
+DIR_SHARE_PAGE = DIR_SELF / "share-page"
+KEY_TEMPLATE = "template/index.html"
+KEY_SITE_INDEX = "index.html"
 
-# if more paths than this changed, invalidate everything with /*
-INVALIDATION_PATHS_MAX = 15
+CONTENT_TYPE_HTML = "text/html; charset=utf-8"
+# a page is asked again by the browser each time (it is one small file)
+CACHE_CONTROL_HTML = "no-cache"
 
 
-def frontend_build():
-    print("building frontend (pnpm build)...")
-    subprocess.run(["pnpm", "build"], cwd=DIR_FRONTEND, check=True)
+def doc_page_build(config, dir_page, dir_scratch):
+    """the doc page of dir_page as one html file -> its bytes."""
+    dir_page = Path(dir_page).resolve()
+    if not dir_page.is_dir():
+        raise SystemExit(f"not a folder: {dir_page}")
+    path_cli = react_doc_dir_get(config) / "main" / "frontend" / "cli" / "doc-cli.js"
+    if not path_cli.is_file():
+        raise SystemExit(f"the cli of react-doc is not at {path_cli} (config share.frontend.react_doc_dir)")
+    path_out = Path(dir_scratch) / "page.html"
+    print(f"building {dir_page} (react-doc build)...")
+    subprocess.run(["node", str(path_cli), "build", str(dir_page), "--out", str(path_out)], check=True)
+    if not path_out.is_file():
+        raise SystemExit(f"the build wrote no {path_out}")
+    return path_out.read_bytes()
 
 
-def web_config_build(config, cognito_gen):
-    region = config["aws"]["region_name"]
-    app_client = config["asset_service"]["cognito"]["app_client"]
-    web_config = {
-        "region": region,
-        "cognito": {
-            "domain": f"https://{cognito_gen['cognito']['domain_prefix']}"
-                      f".auth.{region}.amazoncognito.com",
-            "client_id": cognito_gen["cognito"]["app_client_ids"][app_client],
-        },
-        "api_base": "/api",
-    }
-    return json.dumps(web_config, indent=2).encode()
+def file_read(path):
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise SystemExit(f"not a file: {path}")
+    return path.read_bytes()
 
 
-def local_files_collect(web_config_bytes):
-    """s3 key -> local file bytes. login build goes to the bucket root,
-    main build goes under main/."""
-    files = {"web-config.json": web_config_bytes}
-    for dist_dir, key_prefix in [
-        (DIR_FRONTEND / "dist" / "login", ""),
-        (DIR_FRONTEND / "dist" / "main", "main/"),
-    ]:
-        if not dist_dir.is_dir():
-            raise SystemExit(f"build output missing: {dist_dir}")
-        for path in dist_dir.rglob("*"):
-            if path.is_file():
-                key = key_prefix + path.relative_to(dist_dir).as_posix()
-                files[key] = path.read_bytes()
-    return files
-
-
-def cache_control_for(key):
-    # html and runtime config must always be revalidated; hashed assets never change
-    if key.endswith(".html") or key == "web-config.json":
-        return CACHE_CONTROL_NO_CACHE
-    return CACHE_CONTROL_IMMUTABLE
-
-
-def content_type_for(key):
-    content_type, _ = mimetypes.guess_type(key)
-    return content_type or "application/octet-stream"
-
-
-def bucket_etags_fetch(s3, bucket_name):
-    etags = {}
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket_name):
-        for obj in page.get("Contents", []):
-            etags[obj["Key"]] = obj["ETag"].strip('"')
-    return etags
-
-
-def bucket_sync(s3, bucket_name, files_local):
-    """returns the list of changed/deleted keys (for invalidation)."""
-    etags_remote = bucket_etags_fetch(s3, bucket_name)
-    keys_changed = []
-
-    for key, content in sorted(files_local.items()):
-        # s3 etag of a single-part upload is the md5 of the content
-        md5_local = hashlib.md5(content).hexdigest()
-        if etags_remote.get(key) == md5_local:
-            print(f"  ok      : {key}")
-            continue
-        s3.put_object(
-            Bucket=bucket_name,
-            Key=key,
-            Body=content,
-            ContentType=content_type_for(key),
-            CacheControl=cache_control_for(key),
+def object_ensure(s3, bucket_name, key, data, content_type=CONTENT_TYPE_HTML, cache_control=CACHE_CONTROL_HTML):
+    """the object holds data, with that type and cache-control. True when it
+    was written (it was missing or differed)."""
+    md5_local = hashlib.md5(data).hexdigest()
+    try:
+        head = s3.head_object(Bucket=bucket_name, Key=key)
+        is_same = (
+            head["ETag"].strip('"') == md5_local
+            and head.get("ContentType") == content_type
+            and head.get("CacheControl") == cache_control
         )
-        keys_changed.append(key)
-        print(f"  uploaded: {key}")
+    except s3.exceptions.ClientError as error:
+        if error.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey", "NotFound"):
+            raise
+        is_same = False
+    if is_same:
+        print(f"  ok      : s3://{bucket_name}/{key} ({len(data)} bytes)")
+        return False
+    s3.put_object(Bucket=bucket_name, Key=key, Body=data, ContentType=content_type, CacheControl=cache_control)
+    print(f"  uploaded: s3://{bucket_name}/{key} ({len(data)} bytes)")
+    return True
 
-    keys_stale = sorted(set(etags_remote) - set(files_local))
-    for key in keys_stale:
-        s3.delete_object(Bucket=bucket_name, Key=key)
-        keys_changed.append(key)
-        print(f"  deleted : {key}")
-    return keys_changed
+
+def template_place(config, s3, names, data):
+    print(f"the share page -> {KEY_TEMPLATE} of {names['bucket_share']}")
+    object_ensure(s3, names["bucket_share"], KEY_TEMPLATE, data)
+    print("  shares published from now on serve it; a published share keeps its copy")
 
 
-def cloudfront_invalidate(cloudfront, distribution_id, keys_changed):
-    if not keys_changed:
-        print("nothing changed, no invalidation needed")
+def site_place(config, s3, names, data):
+    print(f"the site -> {KEY_SITE_INDEX} of {names['bucket_site']}")
+    is_changed = object_ensure(s3, names["bucket_site"], KEY_SITE_INDEX, data)
+    share_gen = config_gen_load().get(CONFIG_GEN_KEY) or {}
+    distribution_id = share_gen.get("site_distribution_id")
+    if not distribution_id:
+        print("  the site distribution is not in config_gen.yaml: run ensure_architect.py to serve the site")
         return
-    paths = [f"/{key}" for key in keys_changed]
-    if len(paths) > INVALIDATION_PATHS_MAX:
-        paths = ["/*"]
-    cloudfront.create_invalidation(
-        DistributionId=distribution_id,
-        InvalidationBatch={
-            "Paths": {"Quantity": len(paths), "Items": paths},
-            "CallerReference": datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"),
-        },
-    )
-    print(f"cloudfront invalidation created: {', '.join(paths)}")
+    if is_changed:
+        step_try(
+            "the invalidation of the site (the edges keep the old page until it expires)",
+            invalidation_create, aws_client_make(config, "cloudfront"), distribution_id, ["/", f"/{KEY_SITE_INDEX}"],
+        )
+    else:
+        print("  nothing changed, no invalidation needed")
+    print(f"site url: {share_gen.get('site_url')}")
+
+
+def args_parse():
+    parser = argparse.ArgumentParser(description="place the share page and the site of the asset service")
+    parser.add_argument("--template-file", help="an html file to place as the share page, instead of building share-page/")
+    parser.add_argument("--site", help="a doc page folder to build and place as the site")
+    parser.add_argument("--site-file", help="an html file to place as the site, instead of building one")
+    args = parser.parse_args()
+    if args.site and args.site_file:
+        parser.error("--site and --site-file name the same page: give one")
+    return args
 
 
 def main():
+    args = args_parse()
     config = config_load()
     names = names_build(config)
-    region = config["aws"]["region_name"]
-    cognito_gen = cognito_gen_load()
-
-    frontend_build()
-    web_config_bytes = web_config_build(config, cognito_gen)
-    files_local = local_files_collect(web_config_bytes)
-
     s3 = aws_client_make(config, "s3")
-    bucket_ensure(s3, names["bucket_web"], region)
-
-    print(f"syncing {len(files_local)} files to bucket {names['bucket_web']}...")
-    keys_changed = bucket_sync(s3, names["bucket_web"], files_local)
-
-    # cloudfront exists only after ensure_architect.py has run
-    service_gen = config_gen_load().get("asset_service")
-    if service_gen is None:
-        print("cloudfront not ensured yet (no asset_service in config_gen.yaml),")
-        print("  skipped invalidation. run ensure_architect.py to serve the pages.")
-        return
-    cloudfront = aws_client_make(config, "cloudfront")
-    cloudfront_invalidate(cloudfront, service_gen["cloudfront_distribution_id"], keys_changed)
-    print(f"frontend url: https://{service_gen['cloudfront_domain']}/")
+    is_site = bool(args.site or args.site_file)
+    is_template = args.template_file is not None or not is_site
+    dir_scratch = tempfile.mkdtemp(prefix="asset-share-build-")
+    try:
+        if is_template:
+            data = file_read(args.template_file) if args.template_file else doc_page_build(config, DIR_SHARE_PAGE, dir_scratch)
+            step_try("place the share page", template_place, config, s3, names, data)
+        if is_site:
+            data = file_read(args.site_file) if args.site_file else doc_page_build(config, args.site, dir_scratch)
+            step_try("place the site", site_place, config, s3, names, data)
+    finally:
+        shutil.rmtree(dir_scratch, ignore_errors=True)
+    if denied_report():
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

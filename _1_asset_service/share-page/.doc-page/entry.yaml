@@ -1,0 +1,20 @@
+# The page every temporary page serves (../doc/README.md#temporary-pages): one document holding the
+# block AssetShareView, which reads the share.json beside the page. ensure_frontend.py builds it into
+# one html file and places it at the share service (template/index.html), which copies it into each
+# temporary page it publishes. It needs nothing of a deployment: the same file serves every page.
+docEntry:
+  title: Downloads
+  homeDoc: ~share/index.md
+# the package asset-service, the folder above this one
+packageList:
+  - dir: ../..
+source:
+  - action: addFolder
+    alias: share
+    path: ..
+    collect: recursive
+sidePanelById:
+  main:
+    tree:
+      - doc: ~share/index.md
+        text: Downloads

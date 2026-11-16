@@ -1,0 +1,25 @@
+itemId: w660aa7afvi
+name: ""
+lang: yaml
+contentType: text/yaml
+fileExt: yaml
+owner:
+  ref: frontend:w660aa78bjm
+  role: entry
+versionIdHead: w660aa79a3u
+isDeleted: false
+isLocked: false
+timeCreated: 20261116_09520693+09
+versionList:
+  - versionId: w660aa79a3u
+    versionIdPrevList: []
+    time: 20261116_09520693+09
+    note: the entry of the frontend object Example drive
+    size: 139
+    hash: dc3e0f9391ea909302f79bca2fdb4cab6ddac215
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261116_09520693+09
+    versionId: w660aa79a3u

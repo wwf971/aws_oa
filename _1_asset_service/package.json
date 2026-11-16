@@ -1,0 +1,10 @@
+{
+  "name": "@wwf971/react-doc-package-asset-service",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A react-doc package (doc-package.yaml is its config). Not an npm package; this file marks the folder's .js modules as ES modules for node (tests).",
+  "scripts": {
+    "test": "node --test comp-mdx/drive/DriveData.test.js comp-mdx/cipher/cipher.test.js comp-mdx/password/password-gen.test.js"
+  }
+}

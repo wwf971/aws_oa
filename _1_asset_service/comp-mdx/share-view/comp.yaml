@@ -1,0 +1,6 @@
+# The block of the page every temporary page serves (doc/README.md#temporary-pages): the groups of
+# its share.json, downloadable without signing in.
+compList:
+  - tagName: AssetShareView
+    entry: ./share-view-comp.js
+    export: AssetShareViewDefine

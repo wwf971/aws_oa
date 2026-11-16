@@ -1,0 +1,7 @@
+# the doc page made from a deployment (script-page/page-create.mjs): the values of a deployment are
+# its owner's, and both repositories are public
+site-page/
+# the partition of a drive kept out of git (type.yaml: isGitIgnored)
+.doc-page/object-frontend/**/item/playground/
+# what a script of script-page/ writes for the time it runs
+config.page-script.yaml

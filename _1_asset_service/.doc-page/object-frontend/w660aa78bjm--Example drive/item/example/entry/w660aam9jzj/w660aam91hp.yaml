@@ -1,0 +1,24 @@
+folderName: site
+mode: raw
+size: 115
+entryCount: 3
+timeUploaded: 20261116_09520726+09
+entryList:
+  - path: index.html
+    size: 92
+    contentType: text/html
+    stored:
+      size: 92
+      blobList:
+        - key: blob-5
+          size: 92
+  - path: style.css
+    size: 23
+    contentType: text/css
+    stored:
+      size: 23
+      blobList:
+        - key: blob-6
+          size: 23
+  - path: img
+    isDir: true

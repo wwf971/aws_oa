@@ -26,3 +26,7 @@ CloudFront distribution, api gateway, lambda function, s3 buckets, cognito shoul
 All s3 bucket should not have versioning enabled.
   For s3 bucket for assets, use standard-ia level.
   For s3 bucket for static web resources, use standard storage level.
+
+---
+
+*Kept for reference.* This web drive was replaced on 2026-11-16 by the package asset-service (`../doc/README.md`). Its data was moved into the drive of its owner by `../drive_write.py legacy`: every folder of the tree a group, every asset an upload. Its AWS resources (prefix `asset-service-…`) still exist; `ensure_architect.py --delete all` here removes them.

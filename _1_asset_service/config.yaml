@@ -1,33 +1,66 @@
-# asset service config, example layer. authentic values go to config.0.yaml
-# (git-ignored). account-level config (aws credentials) lives in
-# /2026/aws_oa/config/config.yaml + config.0.yaml.
-# cognito ids (user pool id, app client id) are not configured here: they are
-# read from ../_0_auth_cognito/config_gen.yaml.
+# asset service config (the share service and the site), example layer.
+# authentic values go to config.0.yaml (git-ignored). account-level config
+# (aws credentials, region) lives in /config/config.yaml + config.0.yaml.
+# cognito ids (user pool id, app client ids) and the user table name are not
+# configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
+# what the service answers: doc/share-contract.md; how it is built:
+# asset_service_impl.md. the old web drive of this sub-project is in legacy/
+# with its own config and prefix.
 
 # unified name prefix of all aws resource instances of THIS service (buckets,
-# table, lambda, api, ...). each service has its own prefix. s3 bucket names
-# are unique across ALL aws accounts, so include a personal suffix; only
-# lowercase letters, numbers, hyphens.
-name_prefix: asset-service-example
+# origin access control, lambda, role, api, distributions). resource names
+# terminate it with the '--' separator: {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. a bucket name is unique across ALL aws accounts and holds
+# lowercase letters, digits and hyphens only, so the prefix does too.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-asset-service
 
-asset_service:
+share:
   cognito:
-    # app client (of _0_auth_cognito user pool) used by the frontend login
-    app_client: web
-    # group required to access this service at all
+    # the cognito group a token must carry to use the service at all (-8,
+    # reason groupRequired, without it). '' = every active account
     group_access: asset-service
-    # group whose members are asset-service admin (others are guest)
-    group_admin: admin
+
+  # the limits answered by GET /status (as fileCountMax, ...). they protect
+  # the bill of the aws account. sizes are in bytes
+  limit:
+    # the files of one share
+    file_count_max: 2000
+    # one file (a signed PUT is one request: s3 takes up to 5 GB)
+    file_size_max: 1073741824
+    # the files of one share together
+    share_size_max: 2147483648
+    # the shares of an account that are not revoked (each one is a
+    # cloudfront distribution; an aws account has 200 by default)
+    share_count_max: 10
+
+  upload:
+    # how long a signed url to PUT a file of a share is valid (share/upload
+    # signs again what expired). s3 takes a request started before then
+    url_put_expire_sec: 3600
+
+  cloudfront:
+    # the edge locations of every distribution (the site, each share).
+    # cloudfront has no asia-only price class; every class includes north
+    # america + europe. PriceClass_200 is the cheapest one that adds asia
+    # (tokyo included). other values: PriceClass_100, PriceClass_All
+    price_class: PriceClass_200
+
+  # request rate limit of the http api, enforced by api gateway before the
+  # lambda runs: requests per second on average, and how many at once
+  throttle:
+    rate_limit: 10
+    burst_limit: 20
 
   lambda:
     runtime: python3.12
     memory_mb: 256
-    # folder-asset download zips inside lambda, give it some time
-    timeout_sec: 120
+    # api gateway gives up after 30 sec; the lambda stops just before. it
+    # never waits for cloudfront
+    timeout_sec: 29
 
-  cloudfront:
-    # cloudfront has no asia-only price class; every class always includes
-    # north america + europe. PriceClass_200 is the cheapest one that adds
-    # asia edge locations (incl. tokyo). other values: PriceClass_100
-    # (NA + EU only), PriceClass_All.
-    price_class: PriceClass_200
+  frontend:
+    # the react-doc repository whose cli builds the share page (share-page/)
+    # and the site (ensure_frontend.py). relative to this folder
+    react_doc_dir: ../../react-doc

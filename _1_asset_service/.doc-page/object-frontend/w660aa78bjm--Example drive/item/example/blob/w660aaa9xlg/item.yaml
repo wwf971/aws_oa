@@ -1,0 +1,24 @@
+itemId: w660aaa9xlg
+name: ""
+lang: ""
+contentType: image/svg+xml
+fileExt: svg
+owner:
+  ref: frontend:w660aa78bjm
+versionIdHead: w660aaaa0ek
+isDeleted: false
+isLocked: false
+timeCreated: 20261116_09520701+09
+versionList:
+  - versionId: w660aaaa0ek
+    versionIdPrevList: []
+    time: 20261116_09520701+09
+    note: blob of the frontend object Example drive
+    size: 213
+    hash: f06ce3d378e20d3818a4843c367353d2ad695725
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261116_09520701+09
+    versionId: w660aaaa0ek

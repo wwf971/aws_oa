@@ -1,0 +1,702 @@
+/* The modes of a drive (doc/README.md#the-groups-view): the page's tokens (--color-fd-*), its
+   buttons (.doc-button), and the tones of the cards of cloud-dev-vis for what a thing is. */
+
+.drive {
+	--drive-tone-blue: #2563eb;
+	--drive-tone-teal: #0d9488;
+	--drive-tone-green: #16a34a;
+	--drive-tone-amber: #d97706;
+	--drive-tone-red: #dc2626;
+	--drive-tone-violet: #7c3aed;
+	--drive-tone-slate: #64748b;
+	container-type: inline-size;
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	margin: 0.75rem 0;
+	padding: 0.6rem 0.75rem 0.5rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+	background: var(--color-fd-card, var(--color-fd-background));
+	font-size: 0.8rem;
+	line-height: 1.45;
+}
+
+.drive-loading {
+	margin: 0.75rem 0;
+}
+
+/* ---------- the line at the top ---------- */
+
+.drive-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem 0.6rem;
+	min-height: 1.9rem;
+}
+
+.drive-toolbar-title {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	font-weight: 600;
+	font-size: 0.85rem;
+}
+
+.drive-toolbar-gap {
+	flex: 1 1 auto;
+}
+
+.drive-toolbar .doc-button,
+.drive-button-row .doc-button {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+}
+
+.drive-partition {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	color: var(--color-fd-muted-foreground);
+}
+
+.drive-partition-label {
+	font-size: 0.75rem;
+}
+
+/* ---------- the body: the grid, the panel of the chosen cell ---------- */
+
+.drive-body {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0.6rem;
+}
+
+@container (min-width: 640px) {
+	.drive-body {
+		grid-template-columns: minmax(0, 1fr) 16.5rem;
+		align-items: start;
+	}
+}
+
+.drive-section-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	min-width: 0;
+}
+
+.drive-section {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+	min-width: 0;
+}
+
+.drive-section-title {
+	font-weight: 600;
+	font-size: 0.85rem;
+}
+
+.drive-place {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.1rem;
+	min-height: 1.5rem;
+	color: var(--color-fd-muted-foreground);
+}
+
+.drive-place-step {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.1rem;
+}
+
+.drive-place-segment {
+	padding: 0.1rem 0.35rem;
+	border: 0;
+	border-radius: 3px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+.drive-place-segment:hover {
+	background: var(--color-fd-accent);
+	color: var(--color-fd-accent-foreground, var(--color-fd-foreground));
+}
+
+.drive-place-segment[aria-current='true'] {
+	color: var(--color-fd-foreground);
+	font-weight: 600;
+}
+
+.drive-grid-scroll {
+	overflow: auto;
+	padding: 2px;
+}
+
+.drive-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(var(--drive-cell-size), 1fr));
+	gap: 0.5rem;
+}
+
+.drive-grid-empty {
+	padding: 1.25rem 0.5rem;
+	border: 1px dashed var(--color-fd-border);
+	border-radius: 6px;
+	color: var(--color-fd-muted-foreground);
+	text-align: center;
+}
+
+/* a cell: near square, the icon filling most of it, the name under it on two lines at most */
+.drive-cell {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 0.2rem;
+	min-width: 0;
+	padding: 0.5rem 0.35rem 0.4rem;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	cursor: default;
+	outline: none;
+	user-select: none;
+}
+
+.drive-cell:hover {
+	background: color-mix(in srgb, var(--color-fd-accent) 70%, transparent);
+}
+
+.drive-cell:focus-visible {
+	border-color: var(--color-fd-ring, var(--color-fd-primary));
+}
+
+.drive-cell[aria-selected='true'] {
+	border-color: color-mix(in srgb, var(--color-fd-primary) 55%, transparent);
+	background: color-mix(in srgb, var(--color-fd-primary) 9%, transparent);
+}
+
+.drive-cell.is-missing {
+	opacity: 0.55;
+}
+
+.drive-cell.is-dragged {
+	opacity: 0.4;
+}
+
+.drive-cell.is-drop-before::before,
+.drive-cell-end.is-drop-before::before {
+	content: '';
+	position: absolute;
+	top: 6px;
+	bottom: 6px;
+	left: -0.3rem;
+	width: 3px;
+	border-radius: 2px;
+	background: var(--color-fd-primary);
+}
+
+.drive-cell-end {
+	position: relative;
+	min-height: calc(var(--drive-cell-size) * 0.8);
+}
+
+.drive-cell-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: calc(var(--drive-cell-size) * 0.68);
+	aspect-ratio: 1;
+}
+
+.drive-icon {
+	--drive-tone: var(--drive-tone-slate);
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+	min-width: 2.2rem;
+	min-height: 2.2rem;
+	border-radius: 22%;
+	background: linear-gradient(160deg, color-mix(in srgb, var(--drive-tone) 16%, transparent), color-mix(in srgb, var(--drive-tone) 7%, transparent));
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--drive-tone) 18%, transparent);
+	color: var(--drive-tone);
+}
+
+.drive-icon[data-tone='blue'] { --drive-tone: var(--drive-tone-blue); }
+.drive-icon[data-tone='teal'] { --drive-tone: var(--drive-tone-teal); }
+.drive-icon[data-tone='green'] { --drive-tone: var(--drive-tone-green); }
+.drive-icon[data-tone='amber'] { --drive-tone: var(--drive-tone-amber); }
+.drive-icon[data-tone='red'] { --drive-tone: var(--drive-tone-red); }
+.drive-icon[data-tone='violet'] { --drive-tone: var(--drive-tone-violet); }
+
+.drive-icon-lock {
+	position: absolute;
+	right: -3px;
+	bottom: -3px;
+	display: inline-flex;
+	padding: 3px;
+	border-radius: 999px;
+	background: var(--drive-tone-red);
+	color: #fff;
+	box-shadow: 0 0 0 2px var(--color-fd-card, var(--color-fd-background));
+}
+
+.drive-cell-name {
+	display: -webkit-box;
+	max-width: 100%;
+	overflow: hidden;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	line-height: 1.25;
+	text-align: center;
+	overflow-wrap: anywhere;
+}
+
+.drive-cell-note {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.7rem;
+	white-space: nowrap;
+}
+
+/* ---------- the panel of the chosen cell: its height kept, so choosing does not move the page ---------- */
+
+.drive-detail {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	min-height: 15rem;
+	padding: 0.6rem 0.7rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+	background: var(--color-fd-background);
+	min-width: 0;
+}
+
+/* stacked under the grid (a narrow block), the panel keeps a smaller room */
+@container (max-width: 639px) {
+	.drive-detail {
+		min-height: 9rem;
+	}
+}
+
+.drive-detail.is-empty {
+	justify-content: center;
+	color: var(--color-fd-muted-foreground);
+	text-align: center;
+}
+
+.drive-detail-head {
+	display: flex;
+	align-items: center;
+	gap: 0.55rem;
+	min-width: 0;
+}
+
+.drive-detail-head .drive-icon {
+	width: 2.6rem;
+	height: 2.6rem;
+	flex: none;
+}
+
+.drive-detail-title {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.drive-detail-name {
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+.drive-detail-type,
+.drive-detail-text {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-fact-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+}
+
+.drive-fact {
+	display: grid;
+	grid-template-columns: 5rem minmax(0, 1fr);
+	gap: 0.4rem;
+}
+
+.drive-fact-label {
+	color: var(--color-fd-muted-foreground);
+}
+
+.drive-fact-value {
+	overflow-wrap: anywhere;
+}
+
+.drive-manage {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4rem;
+	padding-top: 0.5rem;
+	border-top: 1px solid var(--color-fd-border);
+}
+
+.drive-manage-row {
+	display: flex;
+	gap: 0.35rem;
+}
+
+.drive-manage-row .drive-input {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+/* a button beside an input has the input's height */
+.drive-manage-row .doc-button {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	height: 2rem;
+	flex: none;
+}
+
+/* ---------- forms ---------- */
+
+.drive-button-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem;
+}
+
+.drive-field {
+	display: flex;
+	flex-direction: column;
+	gap: 0.2rem;
+	min-width: 0;
+}
+
+.drive-field-group {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	gap: 0.5rem;
+}
+
+.drive-field-label {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-input {
+	height: 2rem;
+	padding: 0 0.5rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 4px;
+	background: var(--color-fd-background);
+	color: var(--color-fd-foreground);
+	font: inherit;
+	min-width: 0;
+}
+
+.drive-input:focus {
+	outline: none;
+	border-color: var(--color-fd-primary);
+}
+
+.drive-input-row {
+	display: flex;
+	gap: 0.35rem;
+}
+
+.drive-input-row .drive-input {
+	flex: 1 1 auto;
+}
+
+.drive-input-row .doc-button {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	height: 2rem;
+}
+
+.drive-note {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-note[data-warn] {
+	padding: 0.3rem 0.5rem;
+	border-left: 2px solid var(--drive-tone-amber, #d97706);
+	background: color-mix(in srgb, #d97706 7%, transparent);
+	color: var(--color-fd-foreground);
+}
+
+/* a line of a message keeps its height: a message coming does not move what is below */
+.drive-message {
+	min-height: 1.1rem;
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-message[data-error] {
+	color: var(--color-fd-error, #dc2626);
+}
+
+.drive-problem {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+/* ---------- dialogs ---------- */
+
+.doc-panel-popup.drive-popup {
+	width: min(32rem, 94vw);
+	height: min(40rem, 88vh);
+}
+
+.doc-panel-popup.drive-popup.is-small {
+	height: min(19rem, 80vh);
+}
+
+.drive-popup-body {
+	display: flex;
+	flex-direction: column;
+	padding: 0.75rem 0.9rem;
+	overflow: auto;
+	font-size: 0.8rem;
+}
+
+.drive-form {
+	display: flex;
+	flex-direction: column;
+	gap: 0.6rem;
+}
+
+.drive-drop {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: center;
+	gap: 0.4rem;
+	padding: 1rem 0.75rem;
+	border: 1.5px dashed var(--color-fd-border);
+	border-radius: 6px;
+	color: var(--color-fd-muted-foreground);
+}
+
+.drive-drop.is-over {
+	border-color: var(--color-fd-primary);
+	background: color-mix(in srgb, var(--color-fd-primary) 6%, transparent);
+}
+
+.drive-pending-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+	max-height: 8rem;
+	margin: 0;
+	padding: 0;
+	overflow: auto;
+	list-style: none;
+}
+
+.drive-pending {
+	display: flex;
+	align-items: center;
+	gap: 0.4rem;
+	min-height: 1.6rem;
+}
+
+.drive-pending-name {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.drive-pending-note {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+	white-space: nowrap;
+}
+
+.drive-fieldset {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	margin: 0;
+	padding: 0.4rem 0.6rem 0.5rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+}
+
+.drive-fieldset legend {
+	padding: 0 0.25rem;
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-choice {
+	display: grid;
+	grid-template-columns: auto auto minmax(0, 1fr);
+	align-items: baseline;
+	gap: 0.4rem;
+}
+
+.drive-choice-label {
+	font-weight: 500;
+	white-space: nowrap;
+}
+
+.drive-choice-text {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-check-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.25rem 0.9rem;
+	max-height: 6rem;
+	overflow: auto;
+}
+
+.drive-check {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+}
+
+/* ---------- the map ---------- */
+
+/* the upload clicked in the map: a panel over the canvas, below its path bar, so nothing of the
+   page moves when one is chosen */
+.drive-map-viewport {
+	position: relative;
+	min-width: 0;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+	overflow: hidden;
+}
+
+.drive-map-detail {
+	position: absolute;
+	top: 3.4rem;
+	right: 0.6rem;
+	z-index: 6;
+	width: min(17rem, calc(100% - 1.2rem));
+	max-height: calc(100% - 4.2rem);
+	overflow: auto;
+	border-radius: 6px;
+	box-shadow: 0 6px 18px rgb(0 0 0 / 0.16);
+}
+
+.drive-map-detail .drive-detail {
+	min-height: 0;
+}
+
+.drive-map-detail-close {
+	position: absolute;
+	top: 0.35rem;
+	right: 0.35rem;
+	z-index: 1;
+}
+
+/* ---------- the temporary pages ---------- */
+
+.drive-share-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4rem;
+}
+
+.drive-share {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	padding: 0.5rem 0.6rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+	background: var(--color-fd-background);
+}
+
+.drive-share-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem;
+}
+
+.drive-share-title {
+	font-weight: 600;
+}
+
+.drive-share-url {
+	display: flex;
+	align-items: center;
+	gap: 0.35rem;
+	min-width: 0;
+}
+
+.drive-share-url a {
+	min-width: 0;
+	overflow: hidden;
+	color: var(--color-fd-primary);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.drive-share-meta {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}
+
+.drive-share-new {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding: 0.6rem 0.7rem;
+	border: 1px dashed var(--color-fd-border);
+	border-radius: 6px;
+}
+
+/* ---------- the ciphers ---------- */
+
+.drive-cipher {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	padding: 0.5rem 0.6rem;
+	border: 1px solid var(--color-fd-border);
+	border-radius: 6px;
+	background: var(--color-fd-background);
+}
+
+.drive-cipher-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.4rem;
+}
+
+.drive-cipher-name {
+	font-weight: 600;
+}
+
+.drive-cipher-id {
+	color: var(--color-fd-muted-foreground);
+	font-size: 0.75rem;
+}

@@ -1,0 +1,24 @@
+itemId: w660aanaauz
+name: ""
+lang: ""
+contentType: application/zip
+fileExt: zip
+owner:
+  ref: frontend:w660aa78bjm
+versionIdHead: w660aana0lq
+isDeleted: false
+isLocked: false
+timeCreated: 20261116_09520734+09
+versionList:
+  - versionId: w660aana0lq
+    versionIdPrevList: []
+    time: 20261116_09520734+09
+    note: blob of the frontend object Example drive
+    size: 542
+    hash: 86da6f916f52a7fc7b9e946f17fa57c039e073eb
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261116_09520734+09
+    versionId: w660aana0lq

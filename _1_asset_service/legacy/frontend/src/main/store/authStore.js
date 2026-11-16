@@ -100,17 +100,31 @@ class AuthStore {
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json'
     }
-    const resp = await fetch(this.webConfig.api_base + path, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    })
+    let resp
+    try {
+      resp = await fetch(this.webConfig.api_base + path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+    } catch (error) {
+      return { code: -1, data: null, message: `the service was not reached: ${String(error?.message ?? error)}` }
+    }
     if (resp.status === 401) {
       // authorizer rejected the token (revoked/expired beyond refresh)
       this.redirectToLogin()
       return { code: -10, data: null, message: 'session expired' }
     }
-    return resp.json()
+    // the service answers {code, data, message}. what aws answers itself
+    // before the service runs (a 429, a 500 or 503 of api gateway, an html
+    // error page of cloudfront) has another shape, and is turned into ours
+    // here, so a caller never sees another one
+    const answer = await resp.json().catch(() => undefined)
+    if (answer && typeof answer === 'object' && Number.isInteger(answer.code)) {
+      return answer
+    }
+    const messageOfAws = answer && typeof answer === 'object' ? String(answer.message || '') : ''
+    return { code: -1, data: null, message: `the service answered ${resp.status}${messageOfAws ? `: ${messageOfAws}` : ''}` }
   }
 }
 

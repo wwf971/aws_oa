@@ -1,0 +1,13 @@
+# The config of the package "asset-service" (react-doc: main/doc_page_impl_package.md). Its name
+# and place are fixed: doc-package.yaml at the root of the package. Every key is required.
+# This folder is also the sub-project _1_asset_service of aws_oa: the AWS side (the share service
+# of temporary pages, the hosting of a built page) is its python scripts and backend/ beside the
+# package's folders; the web drive it replaces is in legacy/.
+name: asset-service
+description: "A drive of files and folders kept as items of a frontend object: grouped in groups that may hold groups, encrypted and decrypted in the page by ciphers that are items too, and published as temporary download pages"
+# the packages this one needs, by name (react-doc's package/ folder):
+#   aws-utils      the storage type and the auth kind a drive in the cloud is held by and signed in with
+#   cloud-dev-vis  the switching viewport of the map of the groups
+packageDependList:
+  - { name: aws-utils }
+  - { name: cloud-dev-vis }

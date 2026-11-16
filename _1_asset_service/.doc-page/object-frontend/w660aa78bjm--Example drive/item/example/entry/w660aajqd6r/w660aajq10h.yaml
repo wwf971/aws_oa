@@ -1,0 +1,12 @@
+fileName: secret-plan.md
+contentType: text/markdown
+size: 52
+timeUploaded: 20261116_09520713+09
+stored:
+  size: 106
+  blobList:
+    - key: blob-4
+      size: 106
+cipher:
+  id: aes-gcm-password
+  name: AES-256-GCM, password

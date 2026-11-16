@@ -1,0 +1,5 @@
+# A block of any document: strong random passwords made in the page (doc/README.md#the-password-generator).
+compList:
+  - tagName: PasswordGenerate
+    entry: ./password-comp.js
+    export: PasswordGenerateDefine

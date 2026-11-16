@@ -1,38 +1,65 @@
-# ensure all aws resource instances of the asset service, in dependency order:
-#   s3 buckets -> asset-node table -> lambda role -> lambda function
-#   -> http api (jwt authorizer, route) -> cloudfront distribution
-#   -> web bucket policy (cloudfront-only access)
+# ensure all aws resource instances of the asset service (the share service
+# and the site), in dependency order:
+#   share bucket (cors, lifecycle, tag, policy) -> site bucket (tag)
+#   -> origin access control -> lambda role -> lambda function
+#   -> http api (cors, jwt authorizer, routes, throttle)
+#   -> site distribution -> site bucket policy (that distribution only)
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
-# generated ids are saved to config_gen.yaml. run order and iam permissions:
-# see asset_service_impl.md
+# what was made is saved to config_gen.yaml under share: (the api endpoint,
+# the names, the site domain). the design of every resource is in
+# asset_service_impl.md. the distribution of each share is made at run time
+# by the lambda, not here; --delete all removes those that are left too.
 #
 # generic ensure/delete logic lives in /aws_utils/ (see
 # /doc/aws_oa_impl.md#shared-utilities-aws_utils); this script only holds
-# what is specific to this service: table schema, role policy, lambda env,
-# and the cloudfront setup (only this service has a frontend so far).
+# what is specific to this service: the bucket rules and policies, the role
+# policy, the lambda env, the routes. the form of a distribution is
+# backend/share_cloudfront.py, the same one the lambda makes a share with.
 #
-# cognito ids come from ../_0_auth_cognito/config_gen.yaml (run
-# ensure_cognito.py + ensure_user_table.py there first).
+# the user pool, its app clients and the user table come from
+# ../_0_auth_cognito/config_gen.yaml (run its ensure scripts first). EVERY
+# app client listed there is accepted by the api, so after an app client is
+# added there, run this script again.
+#
+# nothing here reads or touches the storage service (_5_doc_storage) or the
+# old web drive of this sub-project (legacy/, another prefix).
+#
+# an aws call denied to the deploying iam user does not stop the script: it
+# is recorded, the steps that do not depend on it go on, and the list is
+# printed at the end with the iam statements to attach (exit code 2); then
+# run again.
+#
+# ensure everything:            python3 ensure_architect.py
+# place the pages:              python3 ensure_frontend.py [--site <doc page dir>]
+# check what was deployed:      python3 check_deploy.py
+# delete everything:            python3 ensure_architect.py --delete all
+# delete under an old prefix:   python3 ensure_architect.py --delete all --assume-prefix xxx
 
 import argparse
-import copy
 import json
 import sys
-import uuid
 from pathlib import Path
 
 DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
+sys.path.insert(0, str(DIR_SELF / "backend"))
 
 from aws_utils import (
     PATH_ID_UTIL,
+    PATH_TIME_TEXT_UTIL,
+    PATH_USER_IDENTITY_UTIL,
     api_route_ensure,
     api_stage_ensure,
+    api_stage_throttle_ensure,
     bucket_delete,
     bucket_ensure,
+    bucket_policy_ensure,
     delete_confirm,
-    dict_update_deep,
+    denied_report,
+    distribution_ensure,
+    distribution_list_by_comment,
+    distribution_list_delete,
     http_api_delete,
     http_api_ensure,
     jwt_authorizer_ensure,
@@ -40,58 +67,73 @@ from aws_utils import (
     lambda_function_ensure,
     lambda_integration_ensure,
     lambda_invoke_permission_ensure,
+    lambda_log_group_delete,
     lambda_role_delete,
     lambda_role_ensure,
     lambda_zip_build,
-    table_delete,
-    table_ensure,
+    oac_delete,
+    oac_ensure,
+    step_try,
 )
 from config_gen import (
+    CONFIG_GEN_KEY,
     aws_client_make,
+    client_id_list_get,
     cognito_gen_load,
     config_gen_load,
     config_gen_save,
     config_load,
     names_build,
-    timeline_gen_load,
+    origin_domain_get,
+    service_config_build,
 )
+from share_cloudfront import distribution_config_build
 
 DIR_BACKEND = DIR_SELF / "backend"
+# the modules of /aws_utils/ the lambda imports, zipped in at the top level
+LAMBDA_MODULE_PATH_LIST = [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL, PATH_TIME_TEXT_UTIL]
 
-ZIP_TMP_EXPIRE_DAYS = 1
+# the one route answered without a token, and the routes of everything else.
+# the methods are named one by one (no ANY), so an OPTIONS request matches no
+# route and is answered by the cors configuration of the api
+ROUTE_KEY_STATUS = "GET /status"
+ROUTE_KEY_LIST = ["GET /{proxy+}", "POST /{proxy+}"]
 
-# aws managed policy ids (fixed, same in every account)
-CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
-CACHE_POLICY_CACHING_DISABLED = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
-ORIGIN_REQUEST_POLICY_ALL_VIEWER_EXCEPT_HOST = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
-
-ROUTE_KEY_API = "ANY /api/{proxy+}"
-
-# cloudfront DefaultRootObject only covers the root "/". for "/main/" the s3
-# origin is asked for the literal key "main/", which does not exist, and s3
-# answers AccessDenied. this viewer-request function rewrites directory-style
-# urls to their index.html object. it runs only on the s3 behavior (default),
-# never on /api/*.
-FUNCTION_URL_REWRITE_CODE = """\
-function handler(event) {
-    var request = event.request;
-    if (request.uri.endsWith('/')) {
-        request.uri += 'index.html';
-    } else if (!request.uri.split('/').pop().includes('.')) {
-        request.uri += '/index.html';
-    }
-    return request;
+# the cors of the share contract: any origin, GET / POST / OPTIONS, the
+# headers authorization and content-type, no credentials (no cookie)
+CORS_CONFIG_API = {
+    "AllowOrigins": ["*"],
+    "AllowMethods": ["GET", "POST", "OPTIONS"],
+    "AllowHeaders": ["authorization", "content-type"],
+    "MaxAge": 3600,
 }
-"""
+
+# the bucket of the shares: the page PUTs the files by signed urls from any
+# origin (and may read one back)
+CORS_RULE_SHARE = {
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600,
+}
+LIFECYCLE_RULE_LIST_SHARE = [
+    {
+        "ID": "abort-multipart",
+        "Filter": {"Prefix": ""},
+        "Status": "Enabled",
+        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+    },
+]
+
+# how long the creation of the lambda waits for a role iam has just made
+# (/doc/aws_oa_impl.md#iam-propagation: measured up to more than 6 minutes)
+ROLE_ASSUME_WAIT_SEC = 600
 
 
 def args_parse():
-    parser = argparse.ArgumentParser(
-        description="ensure or delete the asset service architecture"
-    )
-    parser.add_argument(
-        "--delete", choices=["all"], help="delete all maintained AWS resources"
-    )
+    parser = argparse.ArgumentParser(description="ensure or delete the asset service architecture (share service, site)")
+    parser.add_argument("--delete", choices=["all"], help="delete all maintained AWS resources")
     parser.add_argument(
         "--assume-prefix",
         help="use this resource name prefix instead of the prefix in local config",
@@ -102,82 +144,89 @@ def args_parse():
     return args
 
 
-# ------------------------------------------------------------------ s3 buckets
-# bucket_ensure() itself lives in /aws_utils/ (shared with ensure_frontend.py)
+# -------------------------------------------------------------------- buckets
 
 
-def bucket_asset_config_ensure(s3, bucket_name):
-    """cors for browser presigned upload/download + lifecycle for zip-tmp/."""
-    s3.put_bucket_cors(
+def share_bucket_ensure(s3, bucket_name, region, name_prefix):
+    """the private bucket of the shares (asset_service_impl.md#the-bucket):
+    what a browser needs to PUT through signed urls (cors), the rule that
+    removes unfinished multipart uploads (lifecycle), the tag of the prefix."""
+    bucket_ensure(s3, bucket_name, region)
+    s3.put_bucket_cors(Bucket=bucket_name, CORSConfiguration={"CORSRules": [CORS_RULE_SHARE]})
+    print("  cors (GET, PUT, HEAD from any origin): ok")
+    s3.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration={"Rules": LIFECYCLE_RULE_LIST_SHARE})
+    print("  lifecycle (unfinished multipart uploads removed after 1 day): ok")
+    bucket_tag_ensure(s3, bucket_name, name_prefix)
+
+
+def site_bucket_ensure(s3, bucket_name, region, name_prefix):
+    """the private bucket of the site: index.html, read by the site distribution only."""
+    bucket_ensure(s3, bucket_name, region)
+    bucket_tag_ensure(s3, bucket_name, name_prefix)
+
+
+def bucket_tag_ensure(s3, bucket_name, name_prefix):
+    # the name of a bucket holds no '_', so the bucket of a test stack does
+    # not carry its prefix letter for letter: the tag does
+    step_try(
+        f"tag the bucket {bucket_name} with its name prefix (identification only, nothing depends on it)",
+        s3.put_bucket_tagging,
         Bucket=bucket_name,
-        CORSConfiguration={
-            "CORSRules": [
-                {
-                    "AllowedOrigins": ["*"],
-                    "AllowedMethods": ["GET", "PUT", "HEAD"],
-                    "AllowedHeaders": ["*"],
-                    "ExposeHeaders": ["ETag"],
-                    "MaxAgeSeconds": 3600,
-                }
-            ]
-        },
+        Tagging={"TagSet": [{"Key": "name-prefix", "Value": name_prefix}]},
     )
-    s3.put_bucket_lifecycle_configuration(
-        Bucket=bucket_name,
-        LifecycleConfiguration={
-            "Rules": [
-                {
-                    "ID": "expire-zip-tmp",
-                    "Filter": {"Prefix": "zip-tmp/"},
-                    "Status": "Enabled",
-                    "Expiration": {"Days": ZIP_TMP_EXPIRE_DAYS},
-                }
-            ]
-        },
-    )
-    print("  asset bucket cors + zip-tmp lifecycle: ok")
 
 
-# --------------------------------------------------------------------- dynamodb
-
-
-def asset_node_table_ensure(dynamodb, table_name):
-    """virtual file tree + asset metadata, one row per tree node.
-    gsi_asset_id is sparse: tree folders have no asset_id, so they don't
-    appear in the index."""
-    table_ensure(
-        dynamodb,
-        table_name,
-        attribute_definitions=[
-            {"AttributeName": "user_id", "AttributeType": "S"},
-            {"AttributeName": "node_id", "AttributeType": "S"},
-            {"AttributeName": "asset_id", "AttributeType": "S"},
-        ],
-        key_schema=[
-            {"AttributeName": "user_id", "KeyType": "HASH"},
-            {"AttributeName": "node_id", "KeyType": "RANGE"},
-        ],
-        gsi_list=[
+def share_bucket_policy_build(bucket_name, account_id):
+    """cloudfront reads share/ only, for a distribution of this account: the
+    distribution of a share is made at run time, so its arn is not known
+    here. record/ and template/ are never read by cloudfront."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
             {
-                "IndexName": "gsi_asset_id",
-                "KeySchema": [{"AttributeName": "asset_id", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "KEYS_ONLY"},
+                "Sid": "CloudFrontReadShare",
+                "Effect": "Allow",
+                "Principal": {"Service": "cloudfront.amazonaws.com"},
+                "Action": "s3:GetObject",
+                "Resource": f"arn:aws:s3:::{bucket_name}/share/*",
+                "Condition": {
+                    "StringEquals": {"AWS:SourceAccount": account_id},
+                    "ArnLike": {"AWS:SourceArn": f"arn:aws:cloudfront::{account_id}:distribution/*"},
+                },
             }
         ],
-    )
+    }
 
 
-# ------------------------------------------------------------------ lambda role
+def site_bucket_policy_build(bucket_name, distribution_arn):
+    """cloudfront reads the site bucket for the site distribution only."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "CloudFrontReadSite",
+                "Effect": "Allow",
+                "Principal": {"Service": "cloudfront.amazonaws.com"},
+                "Action": "s3:GetObject",
+                "Resource": f"arn:aws:s3:::{bucket_name}/*",
+                "Condition": {"StringEquals": {"AWS:SourceArn": distribution_arn}},
+            }
+        ],
+    }
 
 
-def api_role_ensure(iam, names, region, account_id):
-    """execution role of the api lambda: cloudwatch logs, read of the user
-    table (owned by _0_auth_cognito), item access on the asset-node table,
-    object access on the asset bucket, and (when the timeline service is
-    wired) Query/Delete on its timeline-asset table so asset delete can
-    remove collect entries in the same dynamodb transaction. returns the
-    role arn."""
-    policy = {
+# ---------------------------------------------------------------- role/lambda
+
+
+def role_policy_build(names, region, account_id):
+    """policy of the lambda execution role: cloudwatch logs; the user table
+    of _0_auth_cognito, to find the user of a token and to add a person it
+    does not know yet; the objects of the share bucket; the distributions
+    of the account (one per share, made at run time: their ids are not known
+    here)."""
+    arn_table_user = f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_user']}"
+    arn_bucket = f"arn:aws:s3:::{names['bucket_share']}"
+    return {
         "Version": "2012-10-17",
         "Statement": [
             {
@@ -187,453 +236,163 @@ def api_role_ensure(iam, names, region, account_id):
                 "Resource": "*",
             },
             {
-                "Sid": "UserTableRead",
+                "Sid": "UserTable",
                 "Effect": "Allow",
-                "Action": ["dynamodb:Query"],
-                "Resource": [
-                    f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_user']}",
-                    f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_user']}/index/*",
-                ],
+                "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"],
+                "Resource": [arn_table_user, f"{arn_table_user}/index/*"],
             },
             {
-                "Sid": "AssetNodeTable",
+                "Sid": "ShareBucketObjects",
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                "Resource": f"{arn_bucket}/*",
+            },
+            {
+                "Sid": "ShareBucketList",
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": arn_bucket,
+            },
+            {
+                "Sid": "ShareDistributions",
                 "Effect": "Allow",
                 "Action": [
-                    "dynamodb:Query",
-                    "dynamodb:GetItem",
-                    "dynamodb:PutItem",
-                    "dynamodb:UpdateItem",
-                    "dynamodb:DeleteItem",
-                    "dynamodb:BatchWriteItem",
+                    "cloudfront:CreateDistribution*",
+                    "cloudfront:TagResource",
+                    "cloudfront:GetDistribution",
+                    "cloudfront:GetDistributionConfig",
+                    "cloudfront:UpdateDistribution",
+                    "cloudfront:DeleteDistribution",
+                    "cloudfront:CreateInvalidation",
                 ],
-                "Resource": [
-                    f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_asset_node']}",
-                    f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_asset_node']}/index/*",
-                ],
-            },
-            {
-                "Sid": "AssetBucket",
-                "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
-                "Resource": [
-                    f"arn:aws:s3:::{names['bucket_asset']}",
-                    f"arn:aws:s3:::{names['bucket_asset']}/*",
-                ],
+                "Resource": f"arn:aws:cloudfront::{account_id}:distribution/*",
             },
         ],
     }
-    if names.get("table_timeline_asset"):
-        policy["Statement"].append({
-            "Sid": "TimelineAssetTable",
-            "Effect": "Allow",
-            "Action": ["dynamodb:Query", "dynamodb:DeleteItem"],
-            "Resource": [
-                f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_timeline_asset']}",
-                f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_timeline_asset']}/index/*",
-            ],
-        })
-    return lambda_role_ensure(iam, names["lambda_role"], policy)
 
 
-# --------------------------------------------------------------- lambda function
+def api_role_ensure(iam, names, region, account_id):
+    return lambda_role_ensure(iam, names["lambda_role"], role_policy_build(names, region, account_id))
 
 
-def lambda_env_build(names, config):
-    service_config = config["asset_service"]
-    env = {
-        "BUCKET_ASSET": names["bucket_asset"],
-        "TABLE_ASSET_NODE": names["table_asset_node"],
+def lambda_env_build(names, service_config):
+    return {
+        "BUCKET_SHARE": names["bucket_share"],
         "TABLE_USER": names["table_user"],
-        "GROUP_ACCESS": service_config["cognito"]["group_access"],
-        "GROUP_ADMIN": service_config["cognito"]["group_admin"],
+        "SERVICE_CONFIG": json.dumps(service_config, separators=(",", ":"), sort_keys=True),
     }
-    if names.get("table_timeline_asset"):
-        env["TABLE_TIMELINE_ASSET"] = names["table_timeline_asset"]
-    return env
 
 
-def api_lambda_ensure(lambda_client, names, config, role_arn):
+def lambda_zip_get():
+    return lambda_zip_build(DIR_BACKEND, LAMBDA_MODULE_PATH_LIST)
+
+
+def api_lambda_ensure(lambda_client, names, config, role_arn, service_config, assume_wait_sec=ROLE_ASSUME_WAIT_SEC):
+    """service_config: config_gen.service_config_build(); the test hands a
+    variant of it (small limits). the creation is tried again while lambda
+    can not assume the role yet."""
     return lambda_function_ensure(
         lambda_client,
         names["lambda_function"],
-        config["asset_service"]["lambda"],
+        config["share"]["lambda"],
         role_arn,
-        lambda_env_build(names, config),
-        lambda_zip_build(DIR_BACKEND, [PATH_ID_UTIL]),
+        lambda_env_build(names, service_config),
+        lambda_zip_get(),
+        assume_wait_sec=assume_wait_sec,
     )
 
 
-# ------------------------------------------------------------------ cloudfront
+# ------------------------------------------------------------------- http api
 
 
-def oac_ensure(cloudfront, oac_name):
-    params = {}
-    while True:
-        page = cloudfront.list_origin_access_controls(**params)["OriginAccessControlList"]
-        for item in page.get("Items", []):
-            if item["Name"] == oac_name:
-                print(f"origin access control already exists: {oac_name}")
-                return item["Id"]
-        if not page.get("NextMarker"):
-            break
-        params["Marker"] = page["NextMarker"]
-    oac_id = cloudfront.create_origin_access_control(
-        OriginAccessControlConfig={
-            "Name": oac_name,
-            "OriginAccessControlOriginType": "s3",
-            "SigningBehavior": "always",
-            "SigningProtocol": "sigv4",
-        }
-    )["OriginAccessControl"]["Id"]
-    print(f"origin access control created: {oac_name}")
-    return oac_id
+def http_api_routes_ensure(apigw, api_id, lambda_arn, issuer, client_id_list):
+    """the jwt authorizer (access tokens of every app client of the user
+    pool), the lambda behind every route, GET /status without a token."""
+    authorizer_id = jwt_authorizer_ensure(apigw, api_id, issuer, client_id_list)
+    integration_id = lambda_integration_ensure(apigw, api_id, lambda_arn)
+    api_route_ensure(apigw, api_id, ROUTE_KEY_STATUS, integration_id, None)
+    for route_key in ROUTE_KEY_LIST:
+        api_route_ensure(apigw, api_id, route_key, integration_id, authorizer_id)
+    api_stage_ensure(apigw, api_id)
 
 
-def cloudfront_function_ensure(cloudfront, function_name):
-    """ensure the url-rewrite function exists and its LIVE (published) code is
-    current. returns the function arn (association requires a published stage)."""
-    code = FUNCTION_URL_REWRITE_CODE.encode()
-    function_config = {
-        "Comment": "rewrite directory-style urls to their index.html",
-        "Runtime": "cloudfront-js-2.0",
-    }
-    try:
-        desc = cloudfront.describe_function(Name=function_name)
-    except cloudfront.exceptions.NoSuchFunctionExists:
-        created = cloudfront.create_function(
-            Name=function_name, FunctionConfig=function_config, FunctionCode=code
+# ----------------------------------------------------------------------- site
+
+
+def site_distribution_config_build(names, config, oac_id):
+    """the site distribution in the form of backend/share_cloudfront.py: the
+    root of the site bucket."""
+    region = config["aws"]["region_name"]
+    price_class = config["share"]["cloudfront"]["price_class"]
+
+    def config_build(caller_reference):
+        return distribution_config_build(
+            names["site_comment"], caller_reference, origin_domain_get(names["bucket_site"], region), "", oac_id, price_class,
         )
-        cloudfront.publish_function(Name=function_name, IfMatch=created["ETag"])
-        print(f"cloudfront function created + published: {function_name}")
-        return created["FunctionSummary"]["FunctionMetadata"]["FunctionARN"]
 
-    function_arn = desc["FunctionSummary"]["FunctionMetadata"]["FunctionARN"]
-    try:
-        code_live = cloudfront.get_function(Name=function_name, Stage="LIVE")[
-            "FunctionCode"
-        ].read()
-    except cloudfront.exceptions.NoSuchFunctionExists:
-        code_live = None
-    if code_live == code:
-        print(f"cloudfront function already exists: {function_name}, ok")
-        return function_arn
-
-    updated = cloudfront.update_function(
-        Name=function_name,
-        IfMatch=desc["ETag"],
-        FunctionConfig=function_config,
-        FunctionCode=code,
-    )
-    cloudfront.publish_function(Name=function_name, IfMatch=updated["ETag"])
-    print(f"cloudfront function updated + published: {function_name}")
-    return function_arn
+    return config_build
 
 
-def distribution_find(cloudfront, comment):
-    params = {}
-    while True:
-        page = cloudfront.list_distributions(**params)["DistributionList"]
-        for item in page.get("Items", []):
-            if item["Comment"] == comment:
-                return item
-        if not page.get("NextMarker"):
-            return None
-        params["Marker"] = page["NextMarker"]
-
-
-def distribution_config_build(
-    names, config, region, api_id, oac_id, function_arn, caller_reference
-):
-    origin_web = {
-        "Id": "web-s3",
-        "DomainName": f"{names['bucket_web']}.s3.{region}.amazonaws.com",
-        "OriginAccessControlId": oac_id,
-        "S3OriginConfig": {"OriginAccessIdentity": ""},
-        "OriginPath": "",
-        "CustomHeaders": {"Quantity": 0},
-    }
-    origin_api = {
-        "Id": "api-gw",
-        "DomainName": f"{api_id}.execute-api.{region}.amazonaws.com",
-        "OriginPath": "",
-        "CustomHeaders": {"Quantity": 0},
-        "CustomOriginConfig": {
-            "HTTPPort": 80,
-            "HTTPSPort": 443,
-            "OriginProtocolPolicy": "https-only",
-            "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
-        },
-    }
-    behavior_default = {
-        "TargetOriginId": "web-s3",
-        "ViewerProtocolPolicy": "redirect-to-https",
-        "AllowedMethods": {
-            "Quantity": 2,
-            "Items": ["GET", "HEAD"],
-            "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
-        },
-        "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
-        "Compress": True,
-        # url-rewrite function, e.g. /main/ -> /main/index.html
-        "FunctionAssociations": {
-            "Quantity": 1,
-            "Items": [{"FunctionARN": function_arn, "EventType": "viewer-request"}],
-        },
-    }
-    behavior_api = {
-        "PathPattern": "/api/*",
-        "TargetOriginId": "api-gw",
-        "ViewerProtocolPolicy": "redirect-to-https",
-        "AllowedMethods": {
-            "Quantity": 7,
-            "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
-            "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
-        },
-        "CachePolicyId": CACHE_POLICY_CACHING_DISABLED,
-        # forwards all viewer headers (incl. Authorization) except Host
-        "OriginRequestPolicyId": ORIGIN_REQUEST_POLICY_ALL_VIEWER_EXCEPT_HOST,
-        "Compress": True,
-    }
-    return {
-        "CallerReference": caller_reference,
-        "Comment": names["cloudfront_comment"],
-        "Enabled": True,
-        "DefaultRootObject": "index.html",
-        "PriceClass": config["asset_service"]["cloudfront"]["price_class"],
-        "Origins": {"Quantity": 2, "Items": [origin_web, origin_api]},
-        "DefaultCacheBehavior": behavior_default,
-        "CacheBehaviors": {"Quantity": 1, "Items": [behavior_api]},
-    }
-
-
-def distribution_diff_keys(config_existing, config_desired):
-    """compare only the fields this script manages. cloudfront fills many
-    default fields on read, so a full dict compare would always differ."""
-    diff_keys = []
-    for key in ["DefaultRootObject", "PriceClass", "Enabled", "Comment"]:
-        if config_existing.get(key) != config_desired[key]:
-            diff_keys.append(key)
-
-    origins_existing = {
-        origin["Id"]: origin["DomainName"] for origin in config_existing["Origins"]["Items"]
-    }
-    origins_desired = {
-        origin["Id"]: origin["DomainName"] for origin in config_desired["Origins"]["Items"]
-    }
-    if origins_existing != origins_desired:
-        diff_keys.append("Origins")
-
-    behavior_existing = config_existing["DefaultCacheBehavior"]
-    behavior_desired = config_desired["DefaultCacheBehavior"]
-    if behavior_existing.get("CachePolicyId") != behavior_desired["CachePolicyId"]:
-        diff_keys.append("DefaultCacheBehavior")
-
-    assoc_existing = {
-        (item["EventType"], item["FunctionARN"])
-        for item in behavior_existing.get("FunctionAssociations", {}).get("Items", [])
-    }
-    assoc_desired = {
-        (item["EventType"], item["FunctionARN"])
-        for item in behavior_desired["FunctionAssociations"]["Items"]
-    }
-    if assoc_existing != assoc_desired:
-        diff_keys.append("FunctionAssociations")
-
-    behaviors_existing = {
-        (behavior["PathPattern"], behavior["TargetOriginId"], behavior.get("CachePolicyId"))
-        for behavior in config_existing.get("CacheBehaviors", {}).get("Items", [])
-    }
-    behaviors_desired = {
-        (behavior["PathPattern"], behavior["TargetOriginId"], behavior["CachePolicyId"])
-        for behavior in config_desired["CacheBehaviors"]["Items"]
-    }
-    if behaviors_existing != behaviors_desired:
-        diff_keys.append("CacheBehaviors")
-    return diff_keys
-
-
-def distribution_config_merge(config_existing, config_desired):
-    """merge the desired (managed) values into the fetched full config.
-
-    update_distribution demands the COMPLETE config, including fields that
-    cloudfront filled with defaults at creation (OriginReadTimeout,
-    ConnectionTimeout, ...). so never replace a whole block with our minimal
-    desired version; start from the fetched one and deep-merge desired on top.
-    origins are matched by Id, cache behaviors by PathPattern."""
-    merged = copy.deepcopy(config_existing)
-    for key in ["Comment", "Enabled", "DefaultRootObject", "PriceClass"]:
-        merged[key] = config_desired[key]
-
-    def item_merge(item_existing, item_desired):
-        if item_existing is None:
-            return copy.deepcopy(item_desired)
-        item_merged = copy.deepcopy(item_existing)
-        dict_update_deep(item_merged, item_desired)
-        return item_merged
-
-    origins_existing_by_id = {
-        origin["Id"]: origin for origin in config_existing["Origins"]["Items"]
-    }
-    origins_merged = [
-        item_merge(origins_existing_by_id.get(origin["Id"]), origin)
-        for origin in config_desired["Origins"]["Items"]
-    ]
-    merged["Origins"] = {"Quantity": len(origins_merged), "Items": origins_merged}
-
-    merged["DefaultCacheBehavior"] = item_merge(
-        config_existing["DefaultCacheBehavior"], config_desired["DefaultCacheBehavior"]
+def site_distribution_ensure(cloudfront, names, config, oac_id):
+    return distribution_ensure(
+        cloudfront, names["site_comment"], site_distribution_config_build(names, config, oac_id),
+        {"name-prefix": config["name_prefix"]},
     )
 
-    behaviors_existing_by_path = {
-        behavior["PathPattern"]: behavior
-        for behavior in config_existing.get("CacheBehaviors", {}).get("Items", [])
-    }
-    behaviors_merged = [
-        item_merge(behaviors_existing_by_path.get(behavior["PathPattern"]), behavior)
-        for behavior in config_desired["CacheBehaviors"]["Items"]
-    ]
-    merged["CacheBehaviors"] = {"Quantity": len(behaviors_merged), "Items": behaviors_merged}
-    return merged
+
+# --------------------------------------------------------------------- delete
 
 
-def distribution_ensure(cloudfront, names, config, region, api_id, oac_id, function_arn):
-    existing = distribution_find(cloudfront, names["cloudfront_comment"])
-    if existing is None:
-        config_desired = distribution_config_build(
-            names, config, region, api_id, oac_id, function_arn,
-            caller_reference=str(uuid.uuid4()),
-        )
-        dist = cloudfront.create_distribution(DistributionConfig=config_desired)["Distribution"]
-        print(f"cloudfront distribution created: {dist['Id']} ({dist['DomainName']})")
-        print("  (deploying takes several minutes on aws side)")
-        return dist["Id"], dist["DomainName"], dist["ARN"]
-
-    dist_id = existing["Id"]
-    print(f"cloudfront distribution already exists: {dist_id} ({existing['DomainName']})")
-    fetched = cloudfront.get_distribution_config(Id=dist_id)
-    config_existing = fetched["DistributionConfig"]
-    config_desired = distribution_config_build(
-        names, config, region, api_id, oac_id, function_arn,
-        caller_reference=config_existing["CallerReference"],
+def distribution_id_list_find(cloudfront, names):
+    """the site distribution and every share distribution left, by their
+    comments ({prefix}--site, {prefix}--share-{shareId})."""
+    found_list = distribution_list_by_comment(
+        cloudfront,
+        lambda comment: comment == names["site_comment"] or comment.startswith(names["share_comment_prefix"]),
     )
-    diff_keys = distribution_diff_keys(config_existing, config_desired)
-    if not diff_keys:
-        print("  config ok")
-    else:
-        config_updated = distribution_config_merge(config_existing, config_desired)
-        cloudfront.update_distribution(
-            Id=dist_id, IfMatch=fetched["ETag"], DistributionConfig=config_updated
-        )
-        print(f"  updated: {', '.join(diff_keys)}")
-    return dist_id, existing["DomainName"], existing["ARN"]
+    return [(item["Id"], item["Comment"]) for item in found_list]
 
 
-def web_bucket_policy_ensure(s3, bucket_name, distribution_arn):
-    policy = {
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "CloudFrontRead",
-                "Effect": "Allow",
-                "Principal": {"Service": "cloudfront.amazonaws.com"},
-                "Action": "s3:GetObject",
-                "Resource": f"arn:aws:s3:::{bucket_name}/*",
-                "Condition": {"StringEquals": {"AWS:SourceArn": distribution_arn}},
-            }
-        ],
-    }
-    try:
-        existing = json.loads(s3.get_bucket_policy(Bucket=bucket_name)["Policy"])
-    except s3.exceptions.ClientError:
-        existing = None
-    if existing == policy:
-        print("web bucket policy ok")
-        return
-    s3.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(policy))
-    print("web bucket policy set: cloudfront-only access")
-
-
-def distribution_delete(cloudfront, comment):
-    distribution = distribution_find(cloudfront, comment)
-    if distribution is None:
-        print(f"cloudfront distribution does not exist: {comment}")
-        return
-
-    distribution_id = distribution["Id"]
-    fetched = cloudfront.get_distribution_config(Id=distribution_id)
-    distribution_config = fetched["DistributionConfig"]
-    if distribution_config["Enabled"]:
-        distribution_config["Enabled"] = False
-        cloudfront.update_distribution(
-            Id=distribution_id,
-            IfMatch=fetched["ETag"],
-            DistributionConfig=distribution_config,
-        )
-        print(f"cloudfront distribution disabling: {distribution_id}")
-
-    cloudfront.get_waiter("distribution_deployed").wait(Id=distribution_id)
-    fetched = cloudfront.get_distribution_config(Id=distribution_id)
-    cloudfront.delete_distribution(Id=distribution_id, IfMatch=fetched["ETag"])
-    print(f"cloudfront distribution deleted: {distribution_id}")
-
-
-def cloudfront_function_delete(cloudfront, function_name):
-    try:
-        function = cloudfront.describe_function(
-            Name=function_name, Stage="DEVELOPMENT"
-        )
-    except cloudfront.exceptions.NoSuchFunctionExists:
-        print(f"cloudfront function does not exist: {function_name}")
-        return
-    cloudfront.delete_function(Name=function_name, IfMatch=function["ETag"])
-    print(f"cloudfront function deleted: {function_name}")
-
-
-def oac_delete(cloudfront, oac_name):
-    oac_id = None
-    params = {}
-    while True:
-        page = cloudfront.list_origin_access_controls(**params)[
-            "OriginAccessControlList"
-        ]
-        for item in page.get("Items", []):
-            if item["Name"] == oac_name:
-                oac_id = item["Id"]
-                break
-        if oac_id is not None or not page.get("NextMarker"):
-            break
-        params["Marker"] = page["NextMarker"]
-
-    if oac_id is None:
-        print(f"origin access control does not exist: {oac_name}")
-        return
-    fetched = cloudfront.get_origin_access_control(Id=oac_id)
-    cloudfront.delete_origin_access_control(Id=oac_id, IfMatch=fetched["ETag"])
-    print(f"origin access control deleted: {oac_name}")
+def distributions_delete(cloudfront, names):
+    found_list = distribution_id_list_find(cloudfront, names)
+    if not found_list:
+        print(f"no distribution with the comment {names['site_comment']} or {names['share_comment_prefix']}*")
+        return []
+    for distribution_id, comment in found_list:
+        print(f"  found {distribution_id}: {comment}")
+    print("  each is disabled, then deleted when cloudfront has deployed that (minutes)")
+    return distribution_list_delete(cloudfront, [distribution_id for distribution_id, _comment in found_list])
 
 
 def architecture_delete(config, names):
     delete_confirm(
-        f"All asset service AWS resources with prefix {config['name_prefix']!r} "
-        "will be deleted."
+        f"All asset service AWS resources with prefix {config['name_prefix']!r} will be "
+        "deleted: the site, every share with its distribution, the buckets."
     )
-
-    s3 = aws_client_make(config, "s3")
-    dynamodb = aws_client_make(config, "dynamodb")
     iam = aws_client_make(config, "iam")
     lambda_client = aws_client_make(config, "lambda")
+    logs = aws_client_make(config, "logs")
     apigw = aws_client_make(config, "apigatewayv2")
+    s3 = aws_client_make(config, "s3")
     cloudfront = aws_client_make(config, "cloudfront")
 
-    distribution_delete(cloudfront, names["cloudfront_comment"])
-    http_api_delete(apigw, names["http_api"])
-    lambda_delete(lambda_client, names["lambda_function"])
-    cloudfront_function_delete(cloudfront, names["cloudfront_function"])
-    oac_delete(cloudfront, names["cloudfront_oac"])
-    lambda_role_delete(iam, names["lambda_role"])
-    table_delete(dynamodb, names["table_asset_node"])
-    bucket_delete(s3, names["bucket_web"])
-    bucket_delete(s3, names["bucket_asset"])
+    step_try(f"delete the http api {names['http_api']}", http_api_delete, apigw, names["http_api"])
+    step_try(f"delete the lambda {names['lambda_function']}", lambda_delete, lambda_client, names["lambda_function"])
+    step_try(
+        f"delete the log group of the lambda {names['lambda_function']} (it stays, with the logs it holds)",
+        lambda_log_group_delete, logs, names["lambda_function"],
+    )
+    step_try(f"delete the role {names['lambda_role']}", lambda_role_delete, iam, names["lambda_role"])
+    is_ok, left_list = step_try(
+        "delete the distributions (the site, the shares)", distributions_delete, cloudfront, names,
+        action_also_list=["cloudfront:GetDistributionConfig", "cloudfront:UpdateDistribution", "cloudfront:GetDistribution", "cloudfront:DeleteDistribution"],
+    )
+    if is_ok and not left_list:
+        step_try(f"delete the origin access control {names['oac']}", oac_delete, cloudfront, names["oac"])
+    else:
+        print(f"origin access control {names['oac']} kept: a distribution may still name it; run again later")
+    step_try(f"delete the bucket {names['bucket_share']} with its objects", bucket_delete, s3, names["bucket_share"])
+    step_try(f"delete the bucket {names['bucket_site']} with its objects", bucket_delete, s3, names["bucket_site"])
 
 
 # ----------------------------------------------------------------------- main
@@ -641,93 +400,105 @@ def architecture_delete(config, names):
 
 def architecture_ensure(config, names):
     region = config["aws"]["region_name"]
+    share = config["share"]
 
     cognito_gen = cognito_gen_load()
     pool_id = cognito_gen["cognito"]["user_pool_id"]
-    app_client = config["asset_service"]["cognito"]["app_client"]
-    client_id = cognito_gen["cognito"]["app_client_ids"][app_client]
+    client_id_list = client_id_list_get(cognito_gen)
     issuer = f"https://cognito-idp.{region}.amazonaws.com/{pool_id}"
-
     # the user table belongs to _0_auth_cognito (own name prefix), so its
     # actual name is read from that sub-project's generated config
-    if "user_table" not in cognito_gen:
-        raise SystemExit(
-            "user_table not found in _0_auth_cognito/config_gen.yaml, "
-            "run _0_auth_cognito/ensure_user_table.py first"
-        )
     names["table_user"] = cognito_gen["user_table"]["table_name"]
 
-    # the timeline-asset table belongs to _1a_asset_timeline (own name
-    # prefix). when that service is not ensured yet, delete skips collect
-    # entry cleanup; re-run this script after the timeline service is up
-    timeline_gen = timeline_gen_load()
-    table_timeline_asset = (
-        (timeline_gen or {}).get("asset_timeline") or {}
-    ).get("table_timeline_asset")
-    if table_timeline_asset:
-        names["table_timeline_asset"] = table_timeline_asset
-        print(f"timeline-asset table (from _1a_asset_timeline): {table_timeline_asset}")
-    else:
-        print(
-            "timeline-asset table not wired: "
-            "_1a_asset_timeline/config_gen.yaml missing or incomplete"
-        )
-
-    s3 = aws_client_make(config, "s3")
-    dynamodb = aws_client_make(config, "dynamodb")
     iam = aws_client_make(config, "iam")
     lambda_client = aws_client_make(config, "lambda")
     apigw = aws_client_make(config, "apigatewayv2")
+    s3 = aws_client_make(config, "s3")
     cloudfront = aws_client_make(config, "cloudfront")
     sts = aws_client_make(config, "sts")
     account_id = sts.get_caller_identity()["Account"]
 
-    bucket_ensure(s3, names["bucket_asset"], region)
-    bucket_asset_config_ensure(s3, names["bucket_asset"])
-    bucket_ensure(s3, names["bucket_web"], region)
-
-    asset_node_table_ensure(dynamodb, names["table_asset_node"])
-
-    role_arn = api_role_ensure(iam, names, region, account_id)
-    lambda_arn = api_lambda_ensure(lambda_client, names, config, role_arn)
-
-    api_id, api_endpoint = http_api_ensure(apigw, names["http_api"])
-    authorizer_id = jwt_authorizer_ensure(apigw, api_id, issuer, client_id)
-    integration_id = lambda_integration_ensure(apigw, api_id, lambda_arn)
-    api_route_ensure(apigw, api_id, ROUTE_KEY_API, integration_id, authorizer_id)
-    api_stage_ensure(apigw, api_id)
-    lambda_invoke_permission_ensure(
-        lambda_client, names["lambda_function"], region, account_id, api_id
+    is_share_bucket_ok, _value = step_try(
+        f"the share bucket {names['bucket_share']} with its cors, lifecycle and tag",
+        share_bucket_ensure, s3, names["bucket_share"], region, config["name_prefix"],
+    )
+    if is_share_bucket_ok:
+        step_try(
+            "the policy of the share bucket (cloudfront of this account reads share/)",
+            bucket_policy_ensure, s3, names["bucket_share"], share_bucket_policy_build(names["bucket_share"], account_id),
+        )
+    is_site_bucket_ok, _value = step_try(
+        f"the site bucket {names['bucket_site']}", site_bucket_ensure, s3, names["bucket_site"], region, config["name_prefix"],
+    )
+    is_oac_ok, oac_id = step_try(
+        f"the origin access control {names['oac']}", oac_ensure, cloudfront, names["oac"],
+        action_also_list=["cloudfront:CreateOriginAccessControl", "cloudfront:GetOriginAccessControlConfig", "cloudfront:UpdateOriginAccessControl"],
     )
 
-    oac_id = oac_ensure(cloudfront, names["cloudfront_oac"])
-    function_arn = cloudfront_function_ensure(cloudfront, names["cloudfront_function"])
-    dist_id, dist_domain, dist_arn = distribution_ensure(
-        cloudfront, names, config, region, api_id, oac_id, function_arn
+    is_role_ok, role_arn = step_try(
+        f"the lambda role {names['lambda_role']}", api_role_ensure, iam, names, region, account_id
     )
-    web_bucket_policy_ensure(s3, names["bucket_web"], dist_arn)
+    lambda_arn = None
+    if is_role_ok and is_oac_ok:
+        service_config = service_config_build(config, cognito_gen, names, oac_id)
+        _is_ok, lambda_arn = step_try(
+            f"the lambda {names['lambda_function']}",
+            api_lambda_ensure, lambda_client, names, config, role_arn, service_config, ROLE_ASSUME_WAIT_SEC,
+        )
+
+    is_api_ok, api = step_try(f"the http api {names['http_api']}", http_api_ensure, apigw, names["http_api"], CORS_CONFIG_API)
+    api_id, api_endpoint = api if is_api_ok else (None, None)
+    if is_api_ok and lambda_arn:
+        is_route_ok, _value = step_try(
+            "the authorizer, the lambda integration, the routes and the stage of the http api",
+            http_api_routes_ensure, apigw, api_id, lambda_arn, issuer, client_id_list,
+        )
+        if is_route_ok:
+            step_try(
+                "the request rate limit of the http api",
+                api_stage_throttle_ensure, apigw, api_id, share["throttle"],
+            )
+        step_try(
+            "the permission of api gateway to invoke the lambda",
+            lambda_invoke_permission_ensure, lambda_client, names["lambda_function"], region, account_id, api_id,
+        )
+
+    site_id = site_domain = site_arn = None
+    if is_oac_ok and is_site_bucket_ok:
+        is_site_ok, site = step_try(
+            f"the site distribution {names['site_comment']}", site_distribution_ensure, cloudfront, names, config, oac_id,
+            action_also_list=["cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistributionConfig",
+                              "cloudfront:UpdateDistribution", "cloudfront:ListTagsForResource"],
+        )
+        if is_site_ok:
+            site_id, site_domain, site_arn, _status = site
+            step_try(
+                "the policy of the site bucket (the site distribution reads it)",
+                bucket_policy_ensure, s3, names["bucket_site"], site_bucket_policy_build(names["bucket_site"], site_arn),
+            )
 
     config_gen = config_gen_load()
-    config_gen["asset_service"] = {
-        "bucket_asset": names["bucket_asset"],
-        "bucket_web": names["bucket_web"],
-        "table_asset_node": names["table_asset_node"],
-        "lambda_arn": lambda_arn,
-        "api_id": api_id,
+    config_gen[CONFIG_GEN_KEY] = {
         "api_endpoint": api_endpoint,
-        "cloudfront_distribution_id": dist_id,
-        "cloudfront_domain": dist_domain,
-        "cognito_client_id": client_id,
+        "api_id": api_id,
+        "lambda_function": names["lambda_function"],
+        "lambda_arn": lambda_arn,
+        "lambda_role": names["lambda_role"],
+        "bucket_share": names["bucket_share"],
+        "bucket_site": names["bucket_site"],
+        "oac_name": names["oac"],
+        "oac_id": oac_id,
+        "site_distribution_id": site_id,
+        "site_distribution_arn": site_arn,
+        "site_domain": site_domain,
+        "site_url": f"https://{site_domain}/" if site_domain else None,
+        "table_user": names["table_user"],
         "cognito_issuer": issuer,
+        "cognito_client_id_list": client_id_list,
     }
     config_gen_save(config_gen)
-    print(f"saved to config_gen.yaml: cloudfront domain {dist_domain}")
-    print(
-        "next steps:\n"
-        f"  1. add https://{dist_domain}/ to callback_urls and logout_urls of app\n"
-        "     client 'web' in ../_0_auth_cognito/config.0.yaml, rerun ensure_cognito.py\n"
-        "  2. run ensure_frontend.py to build and upload the frontend"
-    )
+    print(f"saved to config_gen.yaml under {CONFIG_GEN_KEY}: api endpoint {api_endpoint}, site {site_domain}")
+    print(f"accepted app clients ({len(client_id_list)}): {', '.join(client_id_list)}")
 
 
 def main():
@@ -739,8 +510,10 @@ def main():
 
     if args.delete == "all":
         architecture_delete(config, names)
-        return
-    architecture_ensure(config, names)
+    else:
+        architecture_ensure(config, names)
+    if denied_report():
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
