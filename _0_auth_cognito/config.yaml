@@ -1,11 +1,25 @@
-# unified name prefix of all aws resource instances of THIS sub-project
-# (currently only the dynamodb user table). each service has its own prefix.
+# unified name prefix of all aws resource instances of THIS sub-project. each
+# service has its own prefix. the user table keeps its older name
+# {name_prefix}-user; the resources of the account service terminate the
+# prefix with the '--' separator: {name_prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. the user pool is named by cognito.user_pool.name.
 name_prefix: test-cognito-example
 
 cognito:
   user_pool:
     name: my-user-pool
+    # false: accounts are created by an administrator only (the ensure script,
+    # or an account admin through the account service)
     self_signup_enabled: false
+
+    # multi-factor authentication of the pool. mode: off | optional | required.
+    # optional: a user who turned it on is asked for the code at every sign-in,
+    # which is what the account service asks of an account admin.
+    # is_totp_enabled: authenticator apps (software tokens) can be used.
+    mfa:
+      mode: optional
+      is_totp_enabled: true
 
     # aws-managed domain gives hosted pages like /login /logout /oauth2/token at
     # https://<prefix>.auth.<region>.amazoncognito.com
@@ -24,6 +38,16 @@ cognito:
         groups:
           - appA-user
           - appB-user
+          - doc-storage
+
+      # the first account admin of the deployment: an account like any other,
+      # marked with the group account-admin. an account of its own is best: once
+      # it turns MFA on it is asked for the code at every sign-in, through every
+      # app client, also by programs that sign in with a password themselves
+      - username: alice-admin
+        email: alice@example.com
+        groups:
+          - account-admin
 
       - username: bob
         email: bob@example.com
@@ -44,10 +68,18 @@ cognito:
         type: string
         mutable: true
 
+    # a group is a plain name, or {name, description}. a group is a grant:
+    # services read the groups of a user from its token.
     groups:
       - appA-user
       - appB-user
       - admin
+      # may use the admin routes of the account service, once it has MFA turned on
+      - name: account-admin
+        description: May issue, change and revoke accounts (needs MFA turned on)
+      # may use the doc storage service (/_5_doc_storage)
+      - name: doc-storage
+        description: May use the doc storage service
 
     resource_servers:
       - identifier: api
@@ -75,4 +107,73 @@ cognito:
             - email
             - api/read
             - api/write
+
+      # the client of a browser page that signs people in by itself: a form in
+      # the page calling the public api of cognito, no hosted ui, so no oauth
+      # block. the settings below are what the auth contract asks of it
+      # (react-doc: package/aws-utils/doc/auth-contract.md).
+      doc:
+        generate_secret: false
+        explicit_auth_flows:
+          - ALLOW_USER_PASSWORD_AUTH
+          - ALLOW_USER_SRP_AUTH
+          - ALLOW_REFRESH_TOKEN_AUTH
+        # signing out revokes the refresh token
+        is_token_revocation_enabled: true
+        # a wrong user name is answered like a wrong password
+        is_user_existence_error_hidden: true
+        token_validity:
+          access_token_minute: 60
+          id_token_minute: 60
+          refresh_token_day: 30
+
+# the account service: http api + lambda through which an account admin
+# issues, changes and revokes accounts, and a person asks for one
+# (auth_cognito_impl.md#account-service).
+account_service:
+  cognito:
+    # app client (of the user pool above) a page signs in with; its id is
+    # what GET /status answers and what the ensure script prints
+    app_client: doc
+    # app clients whose access tokens the api accepts
+    app_client_accepted_list:
+      - doc
+      - web
+    # group whose members may use the /admin routes (with MFA turned on)
+    group_admin: account-admin
+    # groups a new account gets when the admin names none. GET
+    # /admin/group/list marks them isDefault, so the admin console checks
+    # them first in its "new account" form
+    group_default_list:
+      - doc-storage
+
+  # requests for an account, sent without a token (POST /register/request)
+  register_request:
+    is_offered: true
+    # at most this many requests wait for an answer; more are refused
+    open_count_max: 300
+    # a request left unanswered is dropped after this many days
+    ttl_day: 30
+
+  # true: cognito emails the invitation (user name + temporary password) of a
+  # new account and the code of a password reset. false: no email leaves, so
+  # accounts are created silently and a password reset is refused (the test
+  # stack runs this way).
+  is_email_sent: true
+
+  # request rate limits, enforced by api gateway before the lambda runs:
+  # rate_limit = requests per second on average, burst_limit = at once
+  throttle:
+    default:
+      rate_limit: 20
+      burst_limit: 40
+    register_request:
+      rate_limit: 1
+      burst_limit: 2
+
+  lambda:
+    runtime: python3.12
+    memory_mb: 256
+    # listing users asks cognito about every user of the pool
+    timeout_sec: 30
 

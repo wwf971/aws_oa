@@ -1,22 +1,24 @@
-# ensure the dynamodb user table (source of truth of user identity) and the
-# mapping rows for users listed in config. see test_cognito_impl.md#user-table-dynamodb
+# ensure the dynamodb user table (source of truth of who a user is) and the
+# rows of the users listed in config. see auth_cognito_impl.md#user-table
 #
-#   ensure table -> for each config user: ensure mapping rows -> save user ids
+#   ensure table -> for each config user: ensure its rows -> save user ids
+#
+# the rows are the ones of the shared module /aws_utils/user_identity_util.py
+# (identity row, profile row, lock row), written through that module, so this
+# script, the account service and every other service agree on them. a user
+# from before profile rows keeps its user_id and its rows, and gets the
+# profile and lock row it lacks.
 #
 # table name is {name_prefix}-user, prefix from ./config.yaml (each service
 # has its own prefix). other services find this table name via config_gen.yaml.
 # run ensure_cognito.py first: this script reads user pool id from config_gen.yaml.
 
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-
-import boto3
-from boto3.dynamodb.conditions import Key
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from aws_utils import id_generate, table_ensure
+from aws_utils import AUTH_SYSTEM_COGNITO, aws_client_make, table_ensure, user_ensure
 from ensure_cognito import (
     cognito_client_make,
     config_gen_load,
@@ -26,28 +28,24 @@ from ensure_cognito import (
 
 GSI_AUTH_ID = "gsi_auth_id"
 
-# auth_system_type value of the special row marking a script-created user.
-# that row has no user_id_from_auth, so its auth_id is just "script".
-AUTH_SYSTEM_SCRIPT = "script"
-AUTH_SYSTEM_COGNITO = "cognito"
+# origin of a profile row made by this script
+ORIGIN_SCRIPT = "script"
 
 
-def dynamodb_resource_make(config):
-    aws = config["aws"]
-    return boto3.resource(
-        "dynamodb",
-        region_name=aws["region_name"],
-        aws_access_key_id=aws["access_key_id"],
-        aws_secret_access_key=aws["secret_access_key"],
-    )
+def table_user_name_build(config):
+    """the user table keeps the name it was created with, from before the
+    '--' separator rule (/doc/aws_oa.md#sub-project-namespace)."""
+    return f"{config['name_prefix']}-user"
 
 
 # ---------------------------------------------------------------------- table
 
 
 def user_table_ensure(dynamodb, table_name):
+    """dynamodb: a low level client (boto3.client("dynamodb")), as everywhere
+    in this script and in the shared module."""
     table_ensure(
-        dynamodb.meta.client,
+        dynamodb,
         table_name,
         attribute_definitions=[
             {"AttributeName": "user_id", "AttributeType": "S"},
@@ -78,75 +76,61 @@ def cognito_sub_get(cognito, pool_id, username):
     raise ValueError(f"user {username} has no sub attribute")
 
 
-def user_mapping_ensure(table, pool_id, cognito, user_config):
-    """ensure mapping rows of one config user. returns the user_id."""
+def user_rows_ensure(dynamodb, table_name, pool_id, cognito, user_config):
+    """ensure the rows of one config user: its identity in the pool mapped to
+    a user_id, a profile row, a lock row. returns the user_id."""
     username = user_config["username"]
     sub = cognito_sub_get(cognito, pool_id, username)
-    auth_id_cognito = f"{AUTH_SYSTEM_COGNITO}#{sub}"
-
-    found = table.query(
-        IndexName=GSI_AUTH_ID,
-        KeyConditionExpression=Key("auth_id").eq(auth_id_cognito),
-    )["Items"]
-    if found:
-        user_id = found[0]["user_id"]
-        print(f"user {username}: mapping ok (user_id {user_id})")
-        return user_id
-
-    user_id = id_generate()
-    created_at = datetime.now(timezone.utc).isoformat()
-    # special row: this user originates from this script (AdminCreateUser),
-    # not from any auth service, so there is no user_id_from_auth.
-    table.put_item(
-        Item={
-            "user_id": user_id,
-            "auth_id": AUTH_SYSTEM_SCRIPT,
-            "auth_system_type": AUTH_SYSTEM_SCRIPT,
-            "username": username,
-            "created_at": created_at,
-        }
+    profile, is_created = user_ensure(
+        dynamodb,
+        table_name,
+        AUTH_SYSTEM_COGNITO,
+        sub,
+        username=username,
+        email=user_config["email"],
+        name=user_config.get("name", ""),
+        origin=ORIGIN_SCRIPT,
     )
-    table.put_item(
-        Item={
-            "user_id": user_id,
-            "auth_id": auth_id_cognito,
-            "auth_system_type": AUTH_SYSTEM_COGNITO,
-            "user_id_from_auth": sub,
-            "username": username,
-            "email": user_config["email"],
-            "created_at": created_at,
-        }
-    )
-    print(f"user {username}: mapping created (user_id {user_id}, sub {sub})")
+    user_id = profile["user_id"]
+    if is_created:
+        print(f"user {username}: rows created (user_id {user_id}, sub {sub})")
+    else:
+        print(f"user {username}: rows ok (user_id {user_id}, status {profile['status']})")
     return user_id
 
 
 # ----------------------------------------------------------------------- main
 
 
-def main():
+def user_table_rows_ensure():
+    """ensure the table and the rows of the config users, then save the table
+    name and the user ids to config_gen.yaml."""
     config = config_load()
-    table_name = f"{config['name_prefix']}-user"
+    table_name = table_user_name_build(config)
 
     config_gen = config_gen_load()
     pool_id = config_gen.get("cognito", {}).get("user_pool_id")
     if pool_id is None:
         raise SystemExit("user pool id not found in config_gen.yaml, run ensure_cognito.py first")
 
-    dynamodb = dynamodb_resource_make(config)
+    dynamodb = aws_client_make(config, "dynamodb")
     cognito = cognito_client_make(config)
 
     user_table_ensure(dynamodb, table_name)
-    table = dynamodb.Table(table_name)
 
     user_ids = {}
     for user_config in config["cognito"]["user_pool"].get("users", []):
         username = user_config["username"]
-        user_ids[username] = user_mapping_ensure(table, pool_id, cognito, user_config)
+        user_ids[username] = user_rows_ensure(dynamodb, table_name, pool_id, cognito, user_config)
 
     config_gen["user_table"] = {"table_name": table_name, "user_ids": user_ids}
     config_gen_save(config_gen)
     print(f"saved to config_gen.yaml: user table {table_name}, user ids {user_ids}")
+    return config_gen["user_table"]
+
+
+def main():
+    user_table_rows_ensure()
 
 
 if __name__ == "__main__":

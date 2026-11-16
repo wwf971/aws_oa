@@ -81,3 +81,20 @@ def bucket_delete(s3, bucket_name):
     bucket_objects_delete(s3, bucket_name)
     s3.delete_bucket(Bucket=bucket_name)
     print(f"bucket deleted: {bucket_name}")
+
+
+def bucket_policy_ensure(s3, bucket_name, policy):
+    """the bucket policy is policy (a dict); written only when it differs."""
+    import json
+
+    try:
+        existing = json.loads(s3.get_bucket_policy(Bucket=bucket_name)["Policy"])
+    except ClientError as error:
+        if aws_error_code(error) != "NoSuchBucketPolicy":
+            raise
+        existing = None
+    if existing == policy:
+        print(f"  bucket policy of {bucket_name}: ok")
+        return
+    s3.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(policy))
+    print(f"  bucket policy of {bucket_name}: set")

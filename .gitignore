@@ -9,6 +9,9 @@ build/
 deploy*
 
 config.0*
+*.0.jsonc
 config_gen.yaml
 config_gen.json
 *ai-dev*
+# a console login kept beside the config: never tracked
+config/auth.txt

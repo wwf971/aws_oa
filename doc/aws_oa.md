@@ -56,6 +56,8 @@ Measurements and the debugging path behind this rule are in `./aws_oa_impl.md#ia
 
 ## Implementation Preference
 
+Every response a service gives to a request is a json object of one shape: `{code: int, message: str, data: any}`. `code` is 0 for success and negative for a failure; `message` and `data` can be left out; no other key stands at the top level (a count, a token for the next page and the like go inside `data`). It holds for every answer the code of a service produces: a success, a refusal, an unknown route, a request body that is not json, and a failure nobody foresaw (the handler of a lambda catches everything and answers in this shape with http 500, so the error shape of the lambda runtime never reaches a caller). The same holds for answers over other channels (a result row answering an SQS task, an IPC handler of a desktop client). A few answers are given by AWS itself before the code of a service runs (the 401 of a JWT authorizer, a 429 when throttled, a 5xx of API Gateway): a client wrapper turns them into the same shape by their http status, so nothing above the wrapper sees another shape.
+
 PK/SK/GSI of DynamoDB should be properly designed. Generally, GSI projection type should be 'KEYS_ONLY' or 'INCLUDE', not 'ALL'. Reqeusting two times(GSI --> primary) to get full information is allowed.
 
 All id format should conform to `id-format.md`. Time stamp display and storage should conform to `time-format.md`. This should be applied when implementing sub-projects.

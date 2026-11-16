@@ -59,9 +59,14 @@ def lambda_role_ensure(iam, role_name, policy):
     return role_arn
 
 
-def lambda_function_ensure(lambda_client, function_name, lambda_config, role_arn, env, zip_bytes):
+def lambda_function_ensure(
+    lambda_client, function_name, lambda_config, role_arn, env, zip_bytes, assume_wait_sec=120
+):
     """lambda_config: {runtime, memory_mb, timeout_sec} block from sub-project
-    config. handler is fixed to lambda_function.lambda_handler."""
+    config. handler is fixed to lambda_function.lambda_handler.
+    assume_wait_sec: how long the creation is retried while lambda can not
+    assume the role yet; a script that has just created the role passes
+    several minutes."""
     try:
         existing = lambda_client.get_function(FunctionName=function_name)
     except lambda_client.exceptions.ResourceNotFoundException:
@@ -69,7 +74,7 @@ def lambda_function_ensure(lambda_client, function_name, lambda_config, role_arn
         # measured minutes, not seconds (/doc/aws_oa_impl.md#iam-propagation),
         # which is why test scripts reuse persistent roles instead of
         # recreating them. the retry window here covers the remaining gap
-        attempt_max = 24  # 24 attempts * 5 sec
+        attempt_max = max(1, int(assume_wait_sec) // 5)  # one attempt per 5 sec
         for attempt in range(attempt_max):
             try:
                 function_arn = lambda_client.create_function(
@@ -156,3 +161,19 @@ def lambda_role_delete(iam, role_name):
         pass
     iam.delete_role(RoleName=role_name)
     print(f"lambda role deleted: {role_name}")
+
+
+LOG_GROUP_PREFIX_LAMBDA = "/aws/lambda/"
+
+
+def lambda_log_group_delete(logs, function_name):
+    """the cloudwatch log group a lambda writes to (/aws/lambda/{function
+    name}). lambda makes it on the first log line and never removes it, so
+    deleting a function leaves it behind with its stored logs. logs: a boto3
+    logs client."""
+    log_group_name = f"{LOG_GROUP_PREFIX_LAMBDA}{function_name}"
+    try:
+        logs.delete_log_group(logGroupName=log_group_name)
+        print(f"log group deleted: {log_group_name}")
+    except logs.exceptions.ResourceNotFoundException:
+        print(f"log group does not exist: {log_group_name}")

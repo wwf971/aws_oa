@@ -1,19 +1,23 @@
 # ensure the cognito resources on aws match the local config, following steps:
-#   ensure user pool -> ensure resource servers -> ensure app clients
-#   -> disable public signup -> ensure groups -> ensure users
-#   -> ensure group memberships
+#   ensure user pool -> ensure mfa -> ensure resource servers
+#   -> ensure app clients -> disable public signup -> ensure groups
+#   -> ensure users -> ensure group memberships -> ensure domain
 # resource servers are ensured before app clients because app client oauth
 # scopes like api/read only exist after resource server 'api' is created.
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # after ensuring, user pool id and app client ids are saved to config_gen.yaml.
-# iam permissions needed: see test_cognito_impl.md
+# what the pool is set to and why: auth_cognito_impl.md#user-pool.
+# iam permissions needed: auth_cognito_impl.md#iam-policy-of-the-deploy-user.
+# an aws call the deploying iam user is denied does not end the script where
+# the later steps do not depend on it: it is recorded and listed at the end
+# (aws_utils.step_try), and a re-run after the permission is added does it.
 #
 # config layers, later overrides earlier:
 #   /config/config.yaml     aws account config, example
 #   /config/config.0.yaml   aws account config, authentic (git-ignored)
-#   ./config.yaml           cognito test config, example
-#   ./config.0.yaml         cognito test config, authentic (git-ignored)
+#   ./config.yaml           config of this sub-project, example
+#   ./config.0.yaml         config of this sub-project, authentic (git-ignored)
 
 import sys
 from pathlib import Path
@@ -23,7 +27,7 @@ DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
 import aws_utils
-from aws_utils import aws_client_make, dict_update_deep
+from aws_utils import aws_client_make, denied_report, dict_update_deep, step_try
 
 # update_user_pool() resets every field absent from the request to its default,
 # so on update we must send back the existing values of all fields we do not manage.
@@ -215,6 +219,53 @@ def public_signup_ensure(client, pool_id, pool_config):
     print(f"public signup: set to {'disabled' if admin_only else 'enabled'}")
 
 
+# ------------------------------------------------------------------------ mfa
+
+# config value -> value accepted by cognito api
+MFA_MODE_MAP = {"off": "OFF", "optional": "OPTIONAL", "required": "ON"}
+
+# what is left undone when the deploying iam user may not read or set the mfa
+# configuration. reading comes first, so a denied read hides whether the
+# write is allowed: both actions are named in the report
+MFA_NEED_TEXT = (
+    "multi-factor authentication of the user pool set as configured (until then nobody "
+    "can turn on an authenticator app, so nobody passes the admin check of the account service)"
+)
+MFA_ACTION_LIST = ["cognito-idp:GetUserPoolMfaConfig", "cognito-idp:SetUserPoolMfaConfig"]
+
+
+def mfa_ensure(client, pool_id, pool_config):
+    """multi-factor authentication of the pool, from the mfa block of the
+    config: its mode and whether authenticator apps (software tokens, TOTP)
+    can be used. a pool whose config has no mfa block is left as it is."""
+    mfa_config = pool_config.get("mfa")
+    if mfa_config is None:
+        print("mfa: not configured, left as it is")
+        return
+    mode_desired = MFA_MODE_MAP[mfa_config["mode"]]
+    is_totp_desired = bool(mfa_config.get("is_totp_enabled", False))
+
+    current = client.get_user_pool_mfa_config(UserPoolId=pool_id)
+    mode_current = current.get("MfaConfiguration", "OFF")
+    is_totp_current = current.get("SoftwareTokenMfaConfiguration", {}).get("Enabled", False)
+    if mode_current == mode_desired and is_totp_current == is_totp_desired:
+        print(f"mfa: {mfa_config['mode']}, authenticator apps {'on' if is_totp_desired else 'off'}, ok")
+        return
+
+    params = {
+        "UserPoolId": pool_id,
+        "MfaConfiguration": mode_desired,
+        "SoftwareTokenMfaConfiguration": {"Enabled": is_totp_desired},
+    }
+    # set_user_pool_mfa_config() replaces the whole mfa configuration, so the
+    # sms / email mfa settings the pool has are sent back unchanged
+    for key in ("SmsMfaConfiguration", "EmailMfaConfiguration"):
+        if current.get(key):
+            params[key] = current[key]
+    client.set_user_pool_mfa_config(**params)
+    print(f"mfa: set to {mfa_config['mode']}, authenticator apps {'on' if is_totp_desired else 'off'}")
+
+
 # --------------------------------------------------------------------- domain
 
 
@@ -300,17 +351,49 @@ def app_client_find(client, pool_id, client_name):
     return None
 
 
+# desktop / api clients (electron, scripts) log in with username + password
+# through InitiateAuth USER_PASSWORD_AUTH; hosted-ui oauth still works too.
+AUTH_FLOW_DEFAULT = [
+    "ALLOW_USER_PASSWORD_AUTH",
+    "ALLOW_USER_SRP_AUTH",
+    "ALLOW_REFRESH_TOKEN_AUTH",
+]
+
+
 def app_client_desired_build(client_name, client_config):
+    """the settings of an app client this script manages. a client without an
+    oauth block is not offered to the hosted ui (a page signing in with its
+    own form). the optional keys (token revocation, hidden user existence
+    errors, token validity) are only managed for a client that names them, so
+    a client configured without them keeps what it has on aws."""
     oauth = client_config.get("oauth", {})
-    return {
+    oauth_flow_list = [OAUTH_FLOW_MAP[f] for f in oauth.get("flows", [])]
+    desired = {
         "ClientName": client_name,
         "SupportedIdentityProviders": ["COGNITO"],
         "CallbackURLs": client_config.get("callback_urls", []),
         "LogoutURLs": client_config.get("logout_urls", []),
-        "AllowedOAuthFlowsUserPoolClient": True,
-        "AllowedOAuthFlows": [OAUTH_FLOW_MAP[f] for f in oauth.get("flows", [])],
+        "AllowedOAuthFlowsUserPoolClient": bool(oauth_flow_list),
+        "AllowedOAuthFlows": oauth_flow_list,
         "AllowedOAuthScopes": oauth.get("scopes", []),
+        "ExplicitAuthFlows": client_config.get("explicit_auth_flows", AUTH_FLOW_DEFAULT),
     }
+    if "is_token_revocation_enabled" in client_config:
+        desired["EnableTokenRevocation"] = bool(client_config["is_token_revocation_enabled"])
+    if "is_user_existence_error_hidden" in client_config:
+        is_hidden = client_config["is_user_existence_error_hidden"]
+        desired["PreventUserExistenceErrors"] = "ENABLED" if is_hidden else "LEGACY"
+    token_validity = client_config.get("token_validity")
+    if token_validity is not None:
+        desired["AccessTokenValidity"] = token_validity["access_token_minute"]
+        desired["IdTokenValidity"] = token_validity["id_token_minute"]
+        desired["RefreshTokenValidity"] = token_validity["refresh_token_day"]
+        desired["TokenValidityUnits"] = {
+            "AccessToken": "minutes",
+            "IdToken": "minutes",
+            "RefreshToken": "days",
+        }
+    return desired
 
 
 def app_clients_ensure(client, pool_id, clients_config):
@@ -368,18 +451,44 @@ def app_clients_ensure(client, pool_id, clients_config):
 # --------------------------------------------------------------------- groups
 
 
+def group_config_parse(group_config):
+    """a group of the config is a plain name, or {name, description}.
+    returns (name, description); description None = not managed."""
+    if isinstance(group_config, str):
+        return group_config, None
+    return group_config["name"], group_config.get("description")
+
+
+def group_name_list(groups_config):
+    return [group_config_parse(group_config)[0] for group_config in groups_config]
+
+
 def groups_ensure(client, pool_id, groups_config):
-    names_existing = set()
+    description_existing = {}
     paginator = client.get_paginator("list_groups")
     for page in paginator.paginate(UserPoolId=pool_id):
         for group in page["Groups"]:
-            names_existing.add(group["GroupName"])
-    for group_name in groups_config:
-        if group_name in names_existing:
+            description_existing[group["GroupName"]] = group.get("Description")
+    for group_config in groups_config:
+        group_name, description = group_config_parse(group_config)
+        if group_name not in description_existing:
+            params = {"UserPoolId": pool_id, "GroupName": group_name}
+            if description is not None:
+                params["Description"] = description
+            client.create_group(**params)
+            print(f"group created: {group_name}")
+        elif description is None or description_existing[group_name] == description:
             print(f"group already exists: {group_name}")
         else:
-            client.create_group(UserPoolId=pool_id, GroupName=group_name)
-            print(f"group created: {group_name}")
+            is_done, _ = step_try(
+                f"description of the group {group_name} updated",
+                client.update_group,
+                UserPoolId=pool_id,
+                GroupName=group_name,
+                Description=description,
+            )
+            if is_done:
+                print(f"group already exists: {group_name}, description updated")
 
 
 # ---------------------------------------------------------------------- users
@@ -463,12 +572,18 @@ def group_memberships_ensure(client, pool_id, users_config):
 # ----------------------------------------------------------------------- main
 
 
-def main():
+def cognito_ensure():
+    """ensure the user pool and everything in it, then save its ids to
+    config_gen.yaml. returns the cognito block of the generated config."""
     config = config_load()
     pool_config = config["cognito"]["user_pool"]
     client = cognito_client_make(config)
 
     pool_id = user_pool_ensure(client, pool_config)
+    step_try(
+        MFA_NEED_TEXT, mfa_ensure, client, pool_id, pool_config,
+        action_also_list=MFA_ACTION_LIST,
+    )
     resource_servers_ensure(client, pool_id, pool_config.get("resource_servers", []))
     client_ids = app_clients_ensure(client, pool_id, pool_config.get("app_clients", {}))
     public_signup_ensure(client, pool_id, pool_config)
@@ -495,6 +610,13 @@ def main():
     print(f"saved to config_gen.yaml: pool id {pool_id}, client ids {client_ids}")
     for client_name, login_url in login_urls.items():
         print(f"login url ({client_name}): {login_url}")
+    return config_gen["cognito"]
+
+
+def main():
+    cognito_ensure()
+    if denied_report():
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

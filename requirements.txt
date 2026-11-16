@@ -1,0 +1,7 @@
+# what the ensure, check and test scripts import beyond the standard library
+# (/doc/aws_oa_impl.md#running-the-scripts). lambda backends need none of it:
+# boto3 is part of the lambda runtime.
+boto3>=1.34
+PyYAML>=6.0
+# only the scripts of _2_local_es
+elasticsearch>=8,<9

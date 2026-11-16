@@ -20,18 +20,85 @@ What is inside (by topic, one module each):
 | topic | functions | note |
 |---|---|---|
 | layered config | `config_load(dir_sub)`, `config_gen_load(dir_sub)`, `config_gen_save(dir_sub, ...)`, `dict_update_deep`, `aws_client_make` | sub-projects wrap these in their own `config_gen.py`, binding `dir_sub` to their folder |
-| dynamodb | `table_ensure` (create if missing, add missing gsi), `table_delete` | |
-| id issuing | `id_generate(length=16)` (random 0-9a-z id per `id-format.md`), `ID_LENGTH`, `ID_CHARS`, `PATH_ID_UTIL` | the one place ids are issued; see below for lambda backends |
-| lambda | `lambda_zip_build`, `lambda_role_ensure` (trust policy fixed, caller passes the permission policy), `lambda_function_ensure`, `lambda_invoke_permission_ensure`, `lambda_delete`, `lambda_role_delete` | |
-| http api | `http_api_ensure/find/delete`, `jwt_authorizer_ensure`, `lambda_integration_ensure`, `api_route_ensure`, `api_stage_ensure` | api gateway http api with cognito jwt authorizer |
-| s3 | `bucket_ensure` (private, versioning off), `bucket_objects_delete`, `bucket_delete` | |
+| dynamodb | `table_ensure` (create if missing, add missing gsi), `table_ttl_ensure` (time to live on an attribute), `table_delete` | |
+| id issuing | `id_generate(length=16)` (random 0-9a-z id per `id-format.md`), `id_ms48_generate`, `id_ms48_is`, `id_ms48_time_get` (the `ms_48` id of `id-format.md`: 48 bits of unix milliseconds and a 16-bit random offset, in base 36), `ID_LENGTH`, `ID_CHARS`, `PATH_ID_UTIL` | the one place ids are issued; see below for lambda backends. two `ms_48` ids made in the same millisecond can be the same (1 in 65536): pass `is_used`, or write on the condition that the id is free |
+| lambda | `lambda_zip_build`, `lambda_role_ensure` (trust policy fixed, `TRUST_POLICY_LAMBDA`; caller passes the permission policy), `lambda_function_ensure`, `lambda_invoke_permission_ensure`, `lambda_delete`, `lambda_log_group_delete` (the log group a deleted lambda leaves behind), `lambda_role_delete` | |
+| http api | `http_api_ensure/find/delete`, `jwt_authorizer_ensure`, `lambda_integration_ensure`, `api_route_ensure`, `api_stage_ensure`, `api_stage_throttle_ensure` | api gateway http api with cognito jwt authorizer. optional: an own cors configuration, several accepted app clients, a route without an authorizer, request rate limits |
+| s3 | `bucket_ensure` (private, versioning off), `bucket_objects_delete`, `bucket_delete`, `bucket_policy_ensure` | |
+| cloudfront | `oac_ensure/find/delete` (an origin access control for s3, sign always, sigv4, `OAC_CONFIG_S3`), `distribution_ensure` (found by its comment `{prefix}--{name}`, created with tags, the managed fields updated), `distribution_managed_get`, `distribution_config_merge`, `distribution_find`, `distribution_list_by_comment`, `distribution_disable`, `distribution_list_delete` (disable, wait until deployed, delete), `distribution_tag_ensure`, `invalidation_create` | for scripts only; a distribution takes minutes to deploy, which `distribution_list_delete` waits for. `_1_asset_service` is the first user |
+| time text | `time_text_get` (`20261020_18495741+09` of a unix time in ms and a zone), `time_zone_parse` (`"+09"` -> minutes), `PATH_TIME_TEXT_UTIL` | standalone, zipped into lambdas like `id_util.py` (`_1_asset_service`); `_5_doc_storage/backend/time_text.py` is the same logic from before it |
+| user identity | `user_resolve` (token claims -> the user of the user table, its profile read for every request), `mfa_refusal_get` (the MFA rule every service applies after the disabled check: nothing, or the code and reason to answer), `mfa_access_get`, `claims_auth_time_ms`, `user_ensure`, `user_id_find`, `profile_get`, `profile_parse`, `auth_id_build`, `user_cache_clear`, `AUTH_SYSTEM_COGNITO`, `STATUS_ACTIVE`, `STATUS_DISABLED`, `MFA_ACCESS_*`, `PATH_USER_IDENTITY_UTIL` | the rows of the user table of `_0_auth_cognito` (`auth_cognito_impl.md#user-table`); standalone, zipped into lambdas like `id_util.py` |
 | script helpers | `delete_confirm` (typed confirm-YYYYMMDD), `timestamp_make`, `timestamp_resource_make` (`p`/`m` timezone sign for aws resource names), `step`, `check`, `check_count`, `TestFail` | |
+| denied aws calls | `step_try` (run a step; a denied call is recorded instead of ending the script), `denied_record`, `denied_report` (the list, with the iam policy that allows it), `denied_list`, `denied_policy_build`, `denied_parse` | see [Denied AWS Calls](#denied-aws-calls) |
 
 What stays inside a sub-project: everything carrying its own semantics — table schemas, role permission policies, lambda env, resource names — written as small wrappers calling the shared functions (see `_1a_asset_timeline/ensure_architect.py` as the reference shape).
 
 Lambda backends can not import the `aws_utils` package (the deployment zip only contains the backend folder), but they still must not duplicate shared logic that has a standalone module: the ensure script zips that module's file into the deployment zip at the top level (`lambda_zip_build(dir_backend, [PATH_ID_UTIL, ...])`), and the backend imports it as a top level module (`from id_util import id_generate`). This is how every lambda that issues random ids shares the id logic of `id_util.py`.
 
 Two deliberate exceptions: `_2_local_es/config.py` does not delegate to `/aws_utils/`, because `deploy_to_raspi.sh` copies that single file to the home server where the package does not exist; and `_2_local_es/es_client.py` keeps its own tiny `id_random`, so the library stays usable by consumers that do not zip `id_util.py` in. Leave both self-contained.
+
+## Denied AWS Calls
+
+The deploying iam user is allowed a limited set of actions, and a new sub-project or a new resource type usually needs some it does not have yet. An ensure or test script therefore does not stop at the first `AccessDenied`, and never reaches the same effect another way:
+
+```text
+step_try("what is not done without it", func, ...)
+  -> func runs
+       -> an aws call in it is denied: the action and the resource are recorded, (False, None) is returned
+          -> the script leaves out the steps that depend on it and goes on with the rest
+       -> any other error is raised as usual
+at the end of the script: denied_report()
+  -> prints every denied action with its resource and what was left undone,
+     and an iam policy document allowing exactly those
+  -> the script exits with the code 2
+```
+
+Running the script again after the policy is attached does the rest, because every step is an ensure. `_0_auth_cognito` (`ensure_architect.py`, `test.py`) is the reference use.
+
+### Giving the Deploy User a Permission
+
+**The deploy user** is the IAM user whose access key the scripts use: `aws.access_key_id` of `/config/config.0.yaml`. Documents and scripts never write its name, which may change; a script that was denied prints its arn (`the deploying iam user is: arn:aws:iam::…:user/…`), read from the denial itself.
+
+It cannot give itself a permission, and no script tries to. A person does it, signed in to the AWS console as someone who may edit IAM (an administrator of the account):
+
+```text
+the script ends with
+  == N aws call(s) were denied to the deploying iam user
+  iam policy to attach to the deploying iam user        <- a json document: copy it whole
+  the deploying iam user is: arn:aws:iam::…:user/{name}  <- which user
+
+AWS console -> IAM -> Users -> {name} -> Permissions
+  -> Add permissions -> Create inline policy -> JSON
+  -> paste the document -> Next -> a policy name saying what it is for -> Create policy
+
+run the same script again                               <- it does what was left undone
+```
+
+- **One policy per need.** An inline policy is named for what it allows (`auth-cognito-mfa`), so it can be found and removed later. The whole policy a sub-project needs when set up from nothing is in its own implementation document (`{name}_impl.md`, "IAM policy of the deploy user"); the printed one is the part that is missing.
+- **A new permission takes a moment to hold.** A script run right after attaching can still be denied once: run it again ([IAM Propagation](#iam-propagation)).
+- **The printed policy names the resource it was denied on.** A test makes temporary resources of other names (`{prefix}-temp-…`), so the policy for a test is wider than the one for the deployment; the implementation document of the sub-project has both.
+
+| what was denied | what is left undone until it is allowed |
+| --- | --- |
+| `cognito-idp:GetUserPoolMfaConfig`, `cognito-idp:SetUserPoolMfaConfig` on the user pool (`_0_auth_cognito`) | the pool takes no authenticator apps, so no account can turn MFA on, and the account console opens for nobody |
+| `cognito-idp:DeleteUserPool`, `logs:DeleteLogGroup` on temporary resources | `test.py --clean` and `--delete all` leave the temporary pools and log groups of earlier tests behind |
+
+## Running the Scripts
+
+The scripts are plain Python and run on Python 3.8 or later. What they import beyond the standard library is in `/requirements.txt`:
+
+```sh
+python3 -m pip install -r requirements.txt     # once, into the environment the scripts are run with
+cd _0_auth_cognito && python3 ensure_architect.py
+```
+
+**`No module named 'boto3'` although it is installed** means `python3` is not the interpreter of the environment the prompt shows. A terminal can show the name of an environment while its `PATH` still finds another Python first (a terminal opened by an editor that restores an environment, then a shell profile that puts another one in front). Check, and name the interpreter when in doubt:
+
+```sh
+which python3                                   # must lie inside the environment meant
+python3 -c "import boto3; print(boto3.__version__)"
+conda run -n {env} python3 ensure_architect.py  # runs with that environment whatever PATH says
+```
 
 ## IAM Propagation
 
@@ -40,6 +107,7 @@ The rule in `./aws_oa.md#test-design` (stable reused execution roles; deny by ro
 - A freshly created role, with a trust policy byte-identical to a working role's, was rejected by `lambda:CreateFunction` ("The role defined for the function cannot be assumed by Lambda") for 274 seconds in one probe and for more than 6 minutes in another, while creating a function with a role made days earlier succeeded instantly. The commonly documented "retry for a few seconds" does not hold.
 - Rewriting the inline policy of an IN-USE role to REVOKE an action (`dynamodb:DeleteItem`) was still not effective after 2.5 minutes of polling. Newly GRANTED actions in the same kind of rewrite (each test run points the policies at freshly created tables) are effective within seconds. Propagation is asymmetric: allow is fast, revoke is slow.
 - Switching a lambda's execution role (`update_function_configuration` + the `function_updated_v2` waiter) takes effect immediately: configuration changes create new execution environments, which fetch the new role's credentials, so no stale authorization lingers.
+- A call made too early sticks. `_0_auth_cognito/test.py` (2026-11-14) rewrites the policy of its reused role for the tables of the run and creates a fresh lambda with it. When the lambda's first DynamoDB call came about 10 seconds or more after the rewrite, it was allowed at once (two runs). When it came right after the lambda became active, it was denied (`no identity-based policy allows dynamodb:GetItem`, while CloudWatch Logs of the same rewritten policy already worked), and every retry of the same lambda stayed denied: for more than 95 seconds in one run, for 310 seconds in another, after which it was allowed. So after a policy rewrite: wait a moment before the first call, then retry patiently (minutes).
 
 How to tell "wrong trust policy" apart from "slow propagation" when `cannot be assumed` appears (a wrong trust policy never heals, so retrying would be pointless):
 
@@ -106,4 +174,4 @@ Why each block exists:
 - **TestResidueDiscovery**: `--clean` finds leftover temp resources by name matching, which requires the account-level list operations.
 - **TestTempResources**: create/operate/delete of the temp stack itself. The `*-temp-*` arns keep this away from the deployed (non-temp) resources; permissions on deployed resources belong to the sub-project's own deploy policy.
 
-Sub-project specifics on top of this: `_0_auth_cognito/test.py` creates a temporary user pool (cognito permissions in `../_0_auth_cognito/test_cognito_impl.md`); `_1_asset_service/test.py` invokes the DEPLOYED lambda, so it needs `lambda:InvokeFunction` on that function (in `../_1_asset_service/asset_service_impl.md`); `_2_local_es/test.py` needs the raspi worker running and sqs access (in `../_2_local_es/local_es_impl.md`).
+Sub-project specifics on top of this: `_0_auth_cognito/test.py` creates a temporary user pool (cognito permissions in `../_0_auth_cognito/auth_cognito_impl.md`); `_1_asset_service/test.py` invokes the DEPLOYED lambda, so it needs `lambda:InvokeFunction` on that function (in `../_1_asset_service/asset_service_impl.md`); `_2_local_es/test.py` needs the raspi worker running and sqs access (in `../_2_local_es/local_es_impl.md`).

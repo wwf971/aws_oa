@@ -1,0 +1,70 @@
+# storage service config, example layer. authentic values go to config.0.yaml
+# (git-ignored). account-level config (aws credentials, region) lives in
+# /config/config.yaml + config.0.yaml.
+# cognito ids (user pool id, app client ids) and the user table name are not
+# configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
+# what the service is for: doc_storage_req.md; how it is built: doc_storage_impl.md.
+
+# unified name prefix of all aws resource instances of THIS service (table,
+# bucket, lambda, role, api). resource names terminate it with the '--'
+# separator: {prefix}--{resource-name} (/doc/aws_oa.md#sub-project-namespace),
+# so '--' must not occur inside the prefix itself. the bucket name is unique
+# across ALL aws accounts and holds lowercase letters, digits and hyphens
+# only, so the prefix does too. style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-doc-storage
+
+doc_storage:
+  cognito:
+    # the cognito group a token must carry to use the service at all (-8,
+    # reason groupRequired, without it). '' = every active account
+    group_access: doc-storage
+
+  # the limits answered by GET /status (as dataInlineMax, ...). they protect
+  # the bill of the aws account. sizes are in bytes
+  limit:
+    # a version up to this size travels inside a request or an answer, and is
+    # what a dynamodb row may keep of it; a larger one goes through s3. at
+    # most 358400 (350 KB): a dynamodb row holds 400 KB
+    data_inline_max: 262144
+    # not a limit: the size up to which the bytes of an item without a
+    # storagePreference are kept in a dynamodb row; larger ones are kept in
+    # s3 (an item that prefers database keeps them in a row up to
+    # data_inline_max). at most data_inline_max
+    data_row_auto_max: 65536
+    # the size of one version
+    data_size_max: 104857600
+    # how many versions one item/get/list asks for
+    request_list_max: 100
+    # how many spaces one account has
+    space_count_max: 20
+    # the size of one space: the bytes of every version of every item in it
+    space_size_max: 1073741824
+    # the metadata of one item as the service keeps it (its versions with
+    # their notes, dependencies and metadata, its events). at most 380000:
+    # it is one dynamodb row
+    item_meta_size_max: 358400
+
+  data:
+    # how much inline version data one answer of item/get/list carries
+    # before the rest is answered as dataUrl. a lambda answer holds 6 MB
+    answer_inline_max: 4194304
+    # how long a signed url to read a version (dataUrl) is valid
+    url_get_expire_sec: 300
+    # how long a signed url to upload a version is valid
+    url_put_expire_sec: 900
+    # an upload never named by a write is removed from the bucket after
+    # this many days
+    upload_keep_day: 1
+
+  # request rate limit of the http api, enforced by api gateway before the
+  # lambda runs: requests per second on average, and how many at once
+  throttle:
+    rate_limit: 20
+    burst_limit: 40
+
+  lambda:
+    runtime: python3.12
+    # an uploaded version is read once by the lambda (hash, text or not)
+    memory_mb: 512
+    # api gateway gives up after 30 sec; the lambda stops just before
+    timeout_sec: 29

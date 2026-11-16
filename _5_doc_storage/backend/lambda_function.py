@@ -1,0 +1,154 @@
+# the storage service, in lambda behind an api gateway http api. this file is
+# the door only: it turns the event of api gateway into a request of
+# storage_service.StorageService (every route of the storage contract,
+# @react-doc/package/aws-utils/doc/storage-contract.md) and its answer into
+# an http response. design: ../doc_storage_impl.md.
+#
+#   lambda_handler(event)
+#     -> method, path, query, json body, the claims of the token (the jwt
+#        authorizer of api gateway has checked it; GET /status has none)
+#     -> service.request(...)     -> (http status, { code, message, data })
+#     -> the response: json, gzip when the caller takes it and the answer is long
+#
+# ONE RESPONSE FORMAT. the body of every response made here is one json
+# object { code, message, data } (message and data may be left out, no other
+# key): a success, a refusal, an unknown route, a body that is not json, and
+# a failure nobody foresaw. for the last one the whole handler runs inside a
+# catch-all, and so does the making of the service itself (its imports, its
+# clients, its environment): the error shape of the lambda runtime never
+# leaves. the bodies that are not of this shape are the ones aws makes before
+# this code runs (../doc_storage_impl.md#what-aws-answers-itself).
+#
+# cors is answered by api gateway (its cors configuration), not here.
+#
+# environment:
+#   TABLE_DATA       the table of the service
+#   BUCKET_DATA      the bucket of the service
+#   TABLE_USER       the user table of _0_auth_cognito (token subject -> user id;
+#                    the profile row is read for every request: disabled, MFA)
+#   SERVICE_CONFIG   json: the limits, the user pool, the group asked for
+#                    (config_gen.service_config_build)
+
+import base64
+import gzip
+import json
+import os
+import traceback
+
+# an answer shorter than this is sent as it is
+GZIP_SIZE_MIN = 2048
+# what a lambda may answer is 6 MB (the response as json, the body a text in
+# it); the answer is refused before that
+ANSWER_SIZE_MAX = 5800000
+# the time kept for answering when long work (a purge) has to stop
+TIME_RESERVE_MS = 6000
+
+# the code and the http status of a failure of the service itself
+# (storage_service.CODE_FAILURE; said here too, since this file must answer
+# even when that module can not be loaded)
+CODE_FAILURE = -1
+HTTP_STATUS_FAILURE = 500
+
+_service = None
+
+
+def service_get():
+    """the service, made on the first request of an execution environment
+    and kept. made here and not when the module is loaded, so a failure of it
+    (a missing environment variable, a module that does not load) is answered
+    in the response format like any other."""
+    global _service
+    if _service is not None:
+        return _service
+
+    import boto3
+    from botocore.config import Config
+
+    from id_util import id_generate, id_ms48_generate
+    from storage_db import Db
+    from storage_s3 import Bucket
+    from storage_service import StorageService
+    from user_identity_util import claims_group_list, user_resolve
+
+    table_user = os.environ["TABLE_USER"]
+    # the user table is read with a low level client, as user_identity_util
+    # expects; the rows of the service with the client of a resource, which
+    # takes and answers plain python values
+    dynamodb_client = boto3.client("dynamodb")
+    # signature version 4: a signed PUT url then fixes the size and the type of the body
+    s3_client = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+    _service = StorageService(
+        Db(boto3.resource("dynamodb").meta.client, os.environ["TABLE_DATA"]),
+        Bucket(s3_client, os.environ["BUCKET_DATA"]),
+        json.loads(os.environ["SERVICE_CONFIG"]),
+        group_list_get=claims_group_list,
+        user_get=lambda claims: user_resolve(dynamodb_client, table_user, claims),
+        id_make=id_ms48_generate,
+        id_random_make=id_generate,
+    )
+    return _service
+
+
+def lambda_handler(event, context):
+    header_dict = {}
+    try:
+        header_dict = {key.lower(): value for key, value in (event.get("headers") or {}).items()}
+        return response_build(*request_answer(event, context), header_dict)
+    except Exception as error:  # a failure of the service itself, not of the request
+        traceback.print_exc()
+        return response_build(
+            HTTP_STATUS_FAILURE,
+            {"code": CODE_FAILURE, "message": f"the service failed: {type(error).__name__}"},
+            {},
+        )
+
+
+def request_answer(event, context):
+    """one event of api gateway -> (http status, { code, message, data })."""
+    request_context = event.get("requestContext") or {}
+    method = (request_context.get("http") or {}).get("method", "")
+    path = event.get("rawPath") or "/"
+    claims = ((request_context.get("authorizer") or {}).get("jwt") or {}).get("claims")
+
+    def is_time_left():
+        return context is None or context.get_remaining_time_in_millis() > TIME_RESERVE_MS
+
+    try:
+        body = body_parse(event) if method == "POST" else {}
+    except ValueError:
+        return 400, {"code": -1, "message": "the body must be json"}
+    return service_get().request(method, path, event.get("queryStringParameters") or {}, body, claims, is_time_left)
+
+
+def body_parse(event):
+    body = event.get("body")
+    if body is None or body == "":
+        return {}
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode("utf-8")
+    return json.loads(body)
+
+
+def response_build(http_status, answer, header_dict):
+    body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    response = {
+        "statusCode": http_status,
+        "headers": {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"},
+    }
+    if len(body) >= GZIP_SIZE_MIN and "gzip" in header_dict.get("accept-encoding", ""):
+        response["headers"]["content-encoding"] = "gzip"
+        response["isBase64Encoded"] = True
+        response["body"] = base64.b64encode(gzip.compress(body, 6)).decode("ascii")
+    else:
+        response["body"] = body.decode("utf-8")
+    if len(json.dumps(response["body"], ensure_ascii=False).encode("utf-8")) > ANSWER_SIZE_MAX:
+        return response_build(
+            413,
+            {
+                "code": -10,
+                "message": "the answer is longer than the service can send; ask for less at once",
+                "data": {"limit": "answerSizeMax"},
+            },
+            header_dict,
+        )
+    return response
