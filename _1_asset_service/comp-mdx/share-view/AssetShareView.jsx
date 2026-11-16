@@ -5,7 +5,7 @@ import { timeTextDisplay, useCompStateStore } from '@wwf971/react-doc';
 import { cipherLoad } from '../cipher/cipher-host.js';
 import { DRIVE_UNGROUPED_KEY, driveCellListGet, driveModelOfManifestBuild } from '../drive/DriveData.js';
 import { DriveStore } from '../drive/DriveStore.js';
-import { DriveDetail } from '../drive/DriveDetail.jsx';
+import { DriveCellPopover, DriveDetailPopup, driveCellActivate } from '../drive/DriveAction.jsx';
 import { DriveGrid, driveCellViewGet } from '../drive/DriveGrid.jsx';
 import '../drive/Drive.css';
 
@@ -44,9 +44,10 @@ function shareSourceBuild(baseUrl) {
 }
 
 // The page of a temporary page (doc/README.md#temporary-pages; doc/share-contract.md): what was
-// published, as the drive shows it, a group opened by a double click, an upload downloaded and,
-// when it is encrypted, decrypted here with the password the reader was given. Nobody signs in;
-// the page reads only the files beside it.
+// published, as the drive shows it. A click on a group enters it; a click on an upload downloads
+// it, and when it is encrypted asks at the upload for the password the reader was given and
+// decrypts it here. The ⋯ of a cell (or a right click) has its details. Nobody signs in; the page
+// reads only the files beside it.
 //
 //   data.base   where the files are, for trying the page out (default: beside the page)
 export const AssetShareView = observer(function AssetShareView({ data = {}, config = {} }) {
@@ -76,6 +77,7 @@ export const AssetShareView = observer(function AssetShareView({ data = {}, conf
 	const keyList = store.pathGet(SECTION);
 	const groupKey = keyList.at(-1) ?? '';
 	const cellList = driveCellListGet(model, groupKey).map((cell) => driveCellViewGet(model, cell));
+	const groupEnter = (key) => store.pathSet(SECTION, [...keyList, key]);
 	const nameOf = (key) => (key === DRIVE_UNGROUPED_KEY ? 'Not in a group' : model.groupByKey.get(key)?.name ?? key);
 	return (
 		<div className="drive not-prose">
@@ -99,15 +101,17 @@ export const AssetShareView = observer(function AssetShareView({ data = {}, conf
 					<div className="drive-grid-scroll">
 						<DriveGrid
 							cellList={cellList}
-							keySelected={store.keySelected}
 							emptyText="Nothing here."
-							onSelect={(key) => store.select(SECTION, key)}
-							onOpen={(cell) => (cell.isGroup ? store.pathSet(SECTION, [...keyList, cell.key]) : store.select(SECTION, cell.key))}
+							progressByKey={store.progressByKey}
+							keyActive={store.popover.kind ? store.popover.key : ''}
+							onActivate={(cell, element) => driveCellActivate({ store, model, source, cell, sectionId: SECTION, anchor: element, onGroupEnter: groupEnter })}
+							onMenu={(cell, element) => store.popoverOpen('menu', cell.key, SECTION, element)}
 						/>
 					</div>
 				</section>
-				<DriveDetail model={model} cellKey={store.keySelected} store={store} source={source} onGroupOpen={(key) => store.pathSet(SECTION, [...keyList, key])} />
 			</div>
+			<DriveCellPopover store={store} model={model} source={source} onGroupEnter={groupEnter} />
+			<DriveDetailPopup store={store} model={model} source={source} onGroupEnter={groupEnter} />
 		</div>
 	);
 });

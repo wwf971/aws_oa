@@ -134,7 +134,7 @@ share/remove      the record goes (revoked; uploading is revoked and removed at 
 
 ## The site
 
-One page, built by react-doc as a single html file (`react-doc build --out page.html`), is `index.html` of the private bucket `{prefix}--site`, served by the distribution of comment `{prefix}--site`: the same form as a share (`distribution_config_build`), with the root of the bucket as its origin. Its bucket policy lets that one distribution read it (`AWS:SourceArn` is its arn). `ensure_frontend.py --site <doc page dir>` builds and places it, and makes an invalidation of `/` and `/index.html` when it changed. Its url is `share.site_url` of `config_gen.yaml`.
+One page, built by react-doc as a single html file (`react-doc build --out page.html`), is `index.html` of the private bucket `{prefix}--site`, served by the distribution of comment `{prefix}--site`: the same form as a share (`distribution_config_build`), with the root of the bucket as its origin. Its bucket policy lets that one distribution read it (`AWS:SourceArn` is its arn). `ensure_frontend.py --site` builds and places it, and makes an invalidation of `/` and `/index.html` when it changed: the page is the doc page of the deployment, made for the build in a temporary folder and removed after (`site_page.py`, [the README](doc/README.md#a-drive-in-the-cloud)). Its url is `share.site_url` of `config_gen.yaml`, beside the ids of the page's objects (`site_page`).
 
 ## Readings of the contract
 
@@ -191,8 +191,11 @@ ensure_architect.py --delete all    removes all of it (typed confirm-YYYYMMDD), 
                                     {prefix}--share-* too: each is disabled, then deleted once CloudFront has deployed that
                                     (the script waits, up to 30 minutes); --assume-prefix for an old prefix
 ensure_frontend.py                  builds share-page/ (react-doc build) -> template/index.html;  --template-file x.html instead
-ensure_frontend.py --site <dir>     builds that doc page -> index.html of the site, then an invalidation;  --site-file x.html
-publish_gh_pages.py                 the same page (site-page/) on the GitHub Pages of the repository: the branch gh-pages,
+ensure_frontend.py --refresh-shares also into share/{shareId}/index.html of every share still served (ready, deploying), then an invalidation of each
+ensure_frontend.py --site           the doc page of the deployment, made in a temporary folder (site_page.py), built ->
+                                    index.html of the site, then an invalidation; the folder removed.  --site <dir> another
+                                    doc page;  --site-file x.html
+publish_gh_pages.py                 the same page, made the same way, on the GitHub Pages of the repository: the branch gh-pages,
                                     one commit replaced at each publish; --pages-enable turns Pages on (gh cli). no aws change
 drive_write.py legacy|upload|share  writes into the drive of an account as the owner of the deployment: the storage service and
                                     this service asked through their own functions with the account's identity (its sub and

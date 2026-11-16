@@ -5,7 +5,7 @@ import { PanelPopup, timeTextGet, useCompStateStore } from '@wwf971/react-doc';
 import { DRIVE_UNGROUPED_KEY, driveCellListGet, driveGroupMemberAddProblem, driveListMove } from './DriveData.js';
 import { useDriveModel } from './DriveRead.js';
 import { DriveStore } from './DriveStore.js';
-import { DriveDetail } from './DriveDetail.jsx';
+import { DriveCellPopover, DriveDetailPopup, driveCellActivate } from './DriveAction.jsx';
 import { DriveGrid, driveCellViewGet } from './DriveGrid.jsx';
 import {
 	driveGroupCreate, driveGroupMemberAdd, driveGroupMemberListWrite, driveGroupMemberRemove, driveGroupNowGet, driveRemove, driveSourceOfServiceBuild, driveUploadRun,
@@ -33,8 +33,9 @@ export function DriveLoading({ read }) {
 }
 
 // The mode "groups" of a drive (doc/README.md#the-groups-view): the uploads and groups of a place of
-// the drive as a grid of near square cells, a group entered by a double click, the cell chosen in a
-// panel beside the grid with its download.
+// the drive as a grid of near square cells. A click is the action: a group is entered, an upload
+// downloaded at once (an encrypted one asks for its password at the cell first). The ⋯ of a cell,
+// or a right click, opens its menu: its details (a dialog), and when managing, what changes it.
 //
 //   param.group / param.groupList   the groups shown (absent: the top of the drive, every group no group holds)
 //   param.isTitleShown              a title over a single group
@@ -72,17 +73,23 @@ const AssetDriveGroupsBody = observer(function AssetDriveGroupsBody({ service, m
 		const keyList = store.pathGet(section.id);
 		return { keyList, groupKey: keyList.length ? keyList[keyList.length - 1] : section.startKey };
 	};
-	const sectionSelected = sectionList.find((one) => one.id === store.sectionSelected) ?? sectionList[0];
-	const groupKeyOfSelection = placeOf(sectionSelected).groupKey;
+	// the section a popover or the details stand in: the group it shows is the one a cell leaves
+	const sectionOf = (sectionId) => sectionList.find((one) => one.id === sectionId) ?? sectionList[0];
+	const sectionFirst = sectionList[0];
+	const groupKeyOfPopover = placeOf(sectionOf(store.popover.sectionId)).groupKey;
+	const groupEnter = (sectionId) => (key) => {
+		const section = sectionOf(sectionId);
+		store.pathSet(section.id, [...placeOf(section).keyList, key]);
+	};
 	const manage = isManaging ? {
-		groupKey: model.groupByKey.has(groupKeyOfSelection) ? groupKeyOfSelection : '',
+		groupKey: model.groupByKey.has(groupKeyOfPopover) ? groupKeyOfPopover : '',
 		isWritable: !writeReason,
 		reason: writeReason,
 		groupOptionList: (key) => [...model.groupByKey.values()].filter((group) => !driveGroupMemberAddProblem(model, group.key, key)).map((group) => ({ key: group.key, name: group.name })),
 		rename: (key, name) => store.actionRun(() => service.assetMetaSet(key, { name: name.trim() }), 'Renamed.'),
-		leave: (groupKey, key) => store.actionRun(() => driveGroupMemberRemove(service, model, groupKey, key), `Taken out of ${model.groupByKey.get(groupKey)?.name}.`).then((result) => { if (result.code === 0) store.select(store.sectionSelected, ''); }),
-		add: (groupKey, key) => store.actionRun(() => driveGroupMemberAdd(service, model, groupKey, key), `Added to ${model.groupByKey.get(groupKey)?.name}.`).then(() => store.memberAddKeySet('')),
-		remove: (key) => store.actionRun(() => driveRemove(service, model, key, (text) => store.actionSet({ isPending: true, message: text })), 'Deleted.').then((result) => { if (result.code === 0) store.select(store.sectionSelected, ''); }),
+		leave: (groupKey, key) => store.actionRun(() => driveGroupMemberRemove(service, model, groupKey, key), `Taken out of ${model.groupByKey.get(groupKey)?.name}.`),
+		add: (groupKey, key) => store.actionRun(() => driveGroupMemberAdd(service, model, groupKey, key), `Added to ${model.groupByKey.get(groupKey)?.name}.`),
+		remove: (key) => store.actionRun(() => driveRemove(service, model, key, (text) => store.actionSet({ isPending: true, message: text })), 'Deleted.'),
 	} : undefined;
 	// a cell dragged before another: the new order written into the group shown
 	const moveIn = (groupKey) => (key, indexTo) => {
@@ -107,11 +114,11 @@ const AssetDriveGroupsBody = observer(function AssetDriveGroupsBody({ service, m
 				{isManaging ? (
 					<>
 						<button type="button" className="doc-button" data-primary disabled={Boolean(writeReason)} title={writeReason || 'files or a folder, into the group shown'} onClick={() => {
-							const groupKey = placeOf(sectionSelected).groupKey;
+							const groupKey = placeOf(sectionFirst).groupKey;
 							store.uploadOpen({ partition: partitionWrite?.id, groupKeyList: model.groupByKey.has(groupKey) ? [groupKey] : [] });
 						}}><Upload size={12} aria-hidden="true" />Upload…</button>
 						<button type="button" className="doc-button" disabled={Boolean(writeReason)} title={writeReason || 'a group, in the group shown'} onClick={() => {
-							const groupKey = placeOf(sectionSelected).groupKey;
+							const groupKey = placeOf(sectionFirst).groupKey;
 							store.groupNewOpen({ parentKey: model.groupByKey.has(groupKey) ? groupKey : '', partition: partitionWrite?.id });
 						}}><FolderPlus size={12} aria-hidden="true" />New group…</button>
 					</>
@@ -134,13 +141,11 @@ const AssetDriveGroupsBody = observer(function AssetDriveGroupsBody({ service, m
 									<DriveGrid
 										cellList={cellList}
 										cellSize={cellSize}
-										keySelected={store.sectionSelected === section.id ? store.keySelected : ''}
-										emptyText={section.isMissing ? `The drive has no group ${section.startKey}.` : place.groupKey ? 'This group holds nothing yet.' : 'The drive holds nothing yet.'}
-										onSelect={(key) => store.select(section.id, key)}
-										onOpen={(cell) => {
-											if (cell.isGroup) store.pathSet(section.id, [...place.keyList, cell.key]);
-											else store.select(section.id, cell.key);
-										}}
+										progressByKey={store.progressByKey}
+										keyActive={store.popover.sectionId === section.id ? store.popover.key : ''}
+										emptyText={section.isMissing ? `The drive has no group ${section.startKey}.` : driveEmptyTextGet(service, remoteList, place.groupKey ? 'This group holds nothing yet.' : 'The drive holds nothing yet.')}
+										onActivate={(cell, element) => driveCellActivate({ store, model, source, cell, sectionId: section.id, anchor: element, onGroupEnter: groupEnter(section.id) })}
+										onMenu={(cell, element) => store.popoverOpen('menu', cell.key, section.id, element)}
 										onMove={isOrdered ? moveIn(place.groupKey) : undefined}
 										drag={isOrdered ? {
 											keyDragged: store.drag.sectionId === section.id ? store.drag.keyDragged : '', keyOver: store.drag.keyOver,
@@ -152,11 +157,9 @@ const AssetDriveGroupsBody = observer(function AssetDriveGroupsBody({ service, m
 						);
 					})}
 				</div>
-				<DriveDetail model={model} cellKey={store.keySelected} store={store} source={source} manage={manage} onGroupOpen={(key) => {
-					const place = placeOf(sectionSelected);
-					store.pathSet(sectionSelected.id, [...place.keyList, key]);
-				}} />
 			</div>
+			<DriveCellPopover store={store} model={model} source={source} manage={manage} onGroupEnter={groupEnter(store.popover.sectionId)} />
+			<DriveDetailPopup store={store} model={model} source={source} onGroupEnter={groupEnter(store.detailSectionId)} />
 			<div className="drive-message" {...(store.action.isError ? { 'data-error': true } : {})}>{store.action.message}</div>
 			{problemList.length ? (
 				<details className="drive-problem">
@@ -189,6 +192,25 @@ const DrivePlaceBar = observer(function DrivePlaceBar({ model, section, keyList,
 });
 
 // a partition a storage point holds: its state, and what to do about it
+// what an empty grid says: "nothing yet" only once every partition kept at a storage point was
+// read; before, why it was not (signed out, reading, not allowed, out of reach)
+export function driveEmptyTextGet(service, remoteList, textEmpty) {
+	const statusOf = (partition) => partition.storage?.remote?.status ?? 'idle';
+	const signedOut = remoteList.find((one) => statusOf(one) === 'authRequired');
+	if (signedOut) {
+		return (
+			<span className="drive-empty-why">
+				<span>Not read yet: what {signedOut.label || signedOut.id} keeps is read once you are signed in.</span>
+				<button type="button" className="doc-button" data-primary onClick={() => void service.partitionSignIn(signedOut.id)}>Sign in</button>
+			</span>
+		);
+	}
+	if (remoteList.some((one) => ['idle', 'loading'].includes(statusOf(one)))) return 'Reading the drive…';
+	const failed = remoteList.find((one) => ['forbidden', 'unreachable', 'error'].includes(statusOf(one)));
+	if (failed) return `${failed.label || failed.id} was not read${failed.storage.remote.message ? `: ${failed.storage.remote.message}` : '.'}`;
+	return textEmpty;
+}
+
 export const DrivePartitionLine = observer(function DrivePartitionLine({ service, partition }) {
 	const remote = partition.storage?.remote;
 	const status = remote?.status ?? 'idle';

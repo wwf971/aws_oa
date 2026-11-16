@@ -1,7 +1,7 @@
 # The documents of the package: doc/, and the two documents of the sub-project of aws_oa at the
 # top (what it asks, how its AWS side is built). The root is the package folder, so that
 # .doc-page/asset is named by it; comp-mdx/ of a package is never collected. Everything else in
-# the folder is the sub-project's: python, the lambda, the former web drive, generated pages.
+# the folder is the sub-project's: python, the lambda, the former web drive, the share page.
 rules:
   - action: addFolder
     alias: asset-service
@@ -11,7 +11,6 @@ rules:
       - legacy/
       - backend/
       - share-page/
-      - site-page/
       - script-page/
       - node_modules/
       - __pycache__/

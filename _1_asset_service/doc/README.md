@@ -50,7 +50,7 @@ readme.txt                      in no group
 
 ## The groups view
 
-The mode `groups` draws a place of the drive as a grid of near square cells, an icon filling most of each and the name under it. A click chooses a cell, a double click opens it: a group is entered (the line above the grid goes back), an upload is shown in the panel beside the grid, with its download.
+The mode `groups` draws a place of the drive as a grid of near square cells, an icon filling most of each and the name under it. A click on a cell is what it is for: a group is entered (the line above the grid goes back), an upload is downloaded at once, its steps shown under its name. An encrypted upload first asks for its password in a small prompt at the cell, and downloads when it is given; a folder kept in one cipher file comes down as a zip of its files. The ⋯ of a cell (also a right click, or the menu key) opens its menu: download, **Details…** (a dialog with its size, how it is kept, its cipher, when it was uploaded, the groups it is in, and the files of a folder kept as it is), and, while the drive is changed, the changes below.
 
 <!--renderComp=ObjectFrontend-->
 ```yaml
@@ -77,11 +77,11 @@ param:
 | `cellSize` | the size of a cell, in px (72 to 200) | `112` |
 | `height` | the most a grid is tall before it scrolls | `26rem` |
 
-**Changing the drive** happens in the edit mode of the document, as every mode writes: **Upload…** into the group shown, **New group…**, and in the panel of a cell, renaming it, adding it to another group, taking it out of the group shown, and deleting it for good. Dragging a cell onto another places it before that one and writes the order of the group. A drive held by a storage point belongs to the person signed in rather than to the document, and a built page has no edit mode: there the mode offers **Manage**, which gives the same controls while the drive can be written.
+**Changing the drive** happens in the edit mode of the document, as every mode writes: **Upload…** into the group shown, **New group…**, and in the menu of a cell, renaming it, adding it to another group, taking it out of the group shown, and deleting it for good, each asked in the same small prompt at the cell. Dragging a cell onto another places it before that one and writes the order of the group. A drive held by a storage point belongs to the person signed in rather than to the document, and a built page has no edit mode: there the mode offers **Manage**, which gives the same controls while the drive can be written.
 
 ## The map
 
-The mode `map` puts every group in one switching viewport of the package cloud-dev-vis (its [flexible switch](../../../react-doc/package/cloud-dev-vis/doc/card-diagram-flexible-switch.md)): at the top, all the groups no group holds, each a card showing what it holds; a click zooms into a group, whose own groups are cards again and whose uploads are icons. The path bar goes back up, and its menus list the groups beside and below. A group held by two groups has a scene under each. An upload clicked is shown beside the viewport, with its download.
+The mode `map` puts every group in one switching viewport of the package cloud-dev-vis (its [flexible switch](@react-doc/package/cloud-dev-vis/doc/card-diagram-flexible-switch.md)): at the top, all the groups no group holds, each a card showing what it holds; a click zooms into a group, whose own groups are cards again and whose uploads are icons. The path bar goes back up, and its menus list the groups beside and below. A group held by two groups has a scene under each. An upload clicked is downloaded, as in the grid: its password asked at it first when it is encrypted, the steps of the download in the line above the viewport.
 
 <!--renderComp=ObjectFrontend-->
 ```yaml
@@ -116,7 +116,7 @@ an upload (DriveTransfer.js driveUploadRun)          a download (driveEntryOpen)
 | encrypted into one file (`cipher`) | one file | a folder cipher: the names and the structure are inside |
 
 - **The blobs come first.** The upload's yaml is written after its blobs and the groups after the upload, and a failure part way removes the blobs already made, so no bytes are left that nothing names.
-- **Where the bytes are kept** may be chosen at the upload: decided by the size, the database, or object storage. It is the `storagePreference` of the blobs, which the storage service honors ([its contract](../../../react-doc/package/aws-utils/doc/storage-contract.md#where-the-bytes-are-kept)); in the folders of a doc page there is one place, and the item only carries it.
+- **Where the bytes are kept** may be chosen at the upload: decided by the size, the database, or object storage. It is the `storagePreference` of the blobs, which the storage service honors ([its contract](@react-doc/package/aws-utils/doc/storage-contract.md#where-the-bytes-are-kept)); in the folders of a doc page there is one place, and the item only carries it.
 - **Large files** are cut into parts, so no blob passes what one version of the storage may hold. A file is read whole into the page, encrypted and decrypted whole: a few hundred MB is what a browser tab handles well.
 
 ## Ciphers
@@ -183,7 +183,7 @@ anyone with the link                        the distribution disabled, then dele
   an encrypted upload: its password, typed in the page; decrypted there
 ```
 
-- **The mode `share`** is the console: the groups to publish and a title, **Publish**, then each page with its state (being deployed, ready, revoked), its link and **Revoke…**. Every page published is an item of the drive (kind `share`) holding its id, link, groups and state, kept in step with what the service answers.
+- **The mode `share`** is the console. It lists the pages published, each with the groups it holds, its state (being deployed, ready, revoked), its link and **Revoke…**. **New temporary page…** opens a dialog: the groups of the drive in the grid of the drive, a click putting one on the page (a group inside a chosen one is marked included), the files that become public listed under them with their sizes and which need a password, then the title and **Publish**. Every page published is an item of the drive (kind `share`) holding its id, link, groups and state, kept in step with what the service answers.
 - **The share page** is one page for every temporary page (`share-page/`, built into one html file and kept by the service), the block `AssetShareView`: the groups of its `share.json` in the grid of the drive, downloaded and decrypted in the page.
 - **What may travel**: the service signs urls for `share.json`, `cipher/{id}.js` and `data/{key}` only, each with a content type it chooses and the size announced; `index.html` is its own. A client cannot make a temporary page serve a page of its own making.
 - **Who may publish**: an account holding the role `asset-service`, checked by the service on every request. The routes, the states and the limits are [the share contract](share-contract.md).
@@ -204,14 +204,17 @@ typeList:
       - { id: local, label: This doc page }                                 # the ciphers
 ```
 
-`script-page/page-create.mjs` makes such a doc page from the deployments of the backends (their `config_gen.yaml`): an auth provider, the storage point, a drive with its ciphers and its share service, and the documents showing them. It is written where git does not look (`site-page/`): the values of a deployment are its owner's. It is published two ways, the same page both times:
+`script-page/page-create.mjs` makes such a doc page from the deployments of the backends (their `config_gen.yaml`): an auth provider, the storage point, a drive with its ciphers and its share service, its cloud partition bound to the point, and the documents showing them. Nothing of the page is kept: it is generated, so it is **made where it is needed and removed after**, in a temporary folder named `site-page` (its alias in links). The values are the deployment's own and stay out of git with the `config_gen.yaml` they come from.
 
-| where | how |
+| what | how |
 | --- | --- |
-| the site bucket of the sub-project, behind its CloudFront distribution | `python3 ensure_frontend.py --site site-page` ([the AWS side](../asset_service_impl.md)) |
+| the site bucket of the sub-project, behind its CloudFront distribution | `python3 ensure_frontend.py --site` ([the AWS side](../asset_service_impl.md)): made, built, placed, removed |
 | the GitHub Pages of the repository aws_oa | `python3 publish_gh_pages.py`: the branch `gh-pages`, one commit replaced at every publish |
+| served from source, to try a change | `node script-page/site-dev.mjs [--port N]` (`launch-dev aws-asset-service`): made, `react-doc dev` on it, removed when the server stops |
 
-**Keep `site-page/`.** The data of every account is filed at the storage service under the identity of the drive object of that page (`{ ownerRef: frontend:{id}, partition: cloud }`). A page made anew has another object, which does not see that data; the old partitions are then listed in the Asset service tab, as kept by no object.
+`site_page.py` is the one way the python scripts make it (`with site_page_made() as dir_page`), `drive_write.py` included.
+
+**The ids are what is kept.** The data of every account is filed at the storage service under the identity of the drive object of the page (`{ ownerRef: frontend:{id}, partition: cloud }`). So the page is made with the same objects every time: the first run records the ids of the account and the drive in this sub-project's `config_gen.yaml` (`site_page: { account_object_id, drive_object_id }`), and every later run makes them again with those ids (react-doc's `object-frontend/create` takes an `id` made before). Losing that entry would make a page with new objects, which do not see the data; the old partitions are then listed in the Asset service tab, as kept by no object, and putting the ids back finds them again.
 
 Two roles of the user pool matter: `doc-storage` to keep a drive at the storage service, `asset-service` to publish temporary pages.
 
@@ -240,7 +243,8 @@ comp-mdx/drive/
   DriveData.js                    the model: descriptors, groups as a DAG, cells, paths, a share
   DriveRead.js                    the assets of a drive as the modes read them
   DriveTransfer.js                uploading and downloading, groups changed
-  AssetDriveGroups.jsx            mode groups, with DriveGrid, DriveDetail, DriveUploadPopup
+  AssetDriveGroups.jsx            mode groups, with DriveGrid, DriveAction (what a click does, the popover
+                                  at a cell, the details), DriveUploadPopup
   AssetDriveMap.jsx, DriveScenes.js   mode map: the scenes of the drive
   AssetDriveShare.jsx, DriveShareApi.js   mode share: the console of the share service
   AssetDriveCipher.jsx            mode cipher
@@ -248,7 +252,8 @@ comp-mdx/cipher/                  cipher-host.js, zip-write.js, source/ (the two
 comp-mdx/password/                PasswordGenerate, password-gen.js
 comp-mdx/share-view/              AssetShareView: the block of a temporary page
 share-page/                       the doc page every temporary page serves
-script-page/                      example-create.mjs, page-create.mjs, upload-prepare.mjs
+script-page/                      example-create.mjs, page-create.mjs, site-dev.mjs, upload-prepare.mjs
+site_page.py                      the doc page of the deployment, made for a script and removed after
 drive_write.py                    into the drive of an account, from outside the page
 publish_gh_pages.py               the doc page of the drive on GitHub Pages
 doc/                              this document, share-contract.md

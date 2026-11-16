@@ -1,9 +1,10 @@
 import { useEffect, useMemo } from 'react';
 import { makeAutoObservable, runInAction } from 'mobx';
 import { observer } from 'mobx-react-lite';
-import { Check, Copy, ExternalLink, Globe, LoaderCircle, RefreshCw, Send } from 'lucide-react';
-import { timeTextDisplay, timeTextGet, useCompStateStore, useDocStores } from '@wwf971/react-doc';
-import { DRIVE_KIND_SHARE, DRIVE_UNGROUPED_KEY, driveClosureGet, driveShareManifestBuild, driveSizeText } from './DriveData.js';
+import { Check, Copy, ExternalLink, Globe, Layers, Lock, LoaderCircle, Plus, RefreshCw, Send } from 'lucide-react';
+import { PanelPopup, timeTextDisplay, timeTextGet, useCompStateStore, useDocStores } from '@wwf971/react-doc';
+import { DRIVE_KIND_SHARE, DRIVE_UNGROUPED_KEY, driveClosureGet, driveEntryLookGet, driveShareManifestBuild, driveSizeText } from './DriveData.js';
+import { DriveGrid, DriveIcon } from './DriveGrid.jsx';
 import { useDriveModel } from './DriveRead.js';
 import { DriveLoading, DrivePartitionLine } from './AssetDriveGroups.jsx';
 import { DRIVE_SHARE_STATE_TEXT, driveShareApiCreate, driveShareFilePut, driveShareStateIsMoving } from './DriveShareApi.js';
@@ -26,6 +27,8 @@ class DriveShareStore {
 	isMessageOfDeploy = false;
 	timeLoaded = 0;
 	draft = { groupKeyList: [], title: '', isPending: false, progressText: '', message: '' };
+	// the dialog of a new temporary page
+	isNewOpen = false;
 	confirm = '';
 	copiedId = '';
 	// the share items of the drive being written now: one write of an item at a time, or the second
@@ -74,6 +77,15 @@ class DriveShareStore {
 		return result;
 	}
 
+	newOpen() {
+		this.isNewOpen = true;
+		this.draft = { ...this.draft, message: '' };
+	}
+
+	newClose() {
+		if (!this.draft.isPending) this.isNewOpen = false;
+	}
+
 	draftSet(field, value) {
 		this.draft = { ...this.draft, [field]: value, message: '' };
 	}
@@ -88,6 +100,7 @@ class DriveShareStore {
 	}
 
 	draftEnd(result) {
+		if (result.code === 0) this.isNewOpen = false;
 		this.draft = result.code === 0
 			? { groupKeyList: [], title: '', isPending: false, progressText: '', message: '' }
 			: { ...this.draft, isPending: false, progressText: '', message: result.message };
@@ -103,7 +116,8 @@ class DriveShareStore {
 }
 
 // The mode "share" of a drive (doc/README.md#temporary-pages): the temporary download pages
-// published from its groups. Each is a CloudFront distribution of its own, made by the share
+// published from its groups: the pages, and the groups each holds; a new one made in a dialog, its
+// groups chosen in the grid of the drive beside the list of what becomes public. Each is a CloudFront distribution of its own, made by the share
 // service (doc/share-contract.md), which this console asks over CORS with the session of the
 // drive's auth provider: metadata.share { url, authProvider } of the drive's entry. The page reads
 // the bytes from the drive as for a download and sends them as they are kept, encrypted where they
@@ -181,11 +195,8 @@ const AssetDriveShareBody = observer(function AssetDriveShareBody({ service, sto
 		store.messageSet(`${share.title} was forgotten.`);
 		return store.listLoad(api);
 	};
-	const closure = driveClosureGet(model, store.draft.groupKeyList);
-	const groupChoiceList = [...model.groupByKey.values()].map((group) => ({ key: group.key, name: group.name }));
-	if (model.ungroupedKeyList.length) groupChoiceList.push({ key: DRIVE_UNGROUPED_KEY, name: 'Not in a group' });
-	const draftProblem = !isSignedIn ? 'Sign in to publish.' : store.draft.groupKeyList.length === 0 ? 'Choose the groups the page shows.' : closure.entryKeyList.length === 0 ? 'Those groups hold no upload.' : writeReason;
 	const limit = store.status.data?.limit;
+	const shareRecordedOnlyList = model.shareList.filter((item) => isSignedIn && store.timeLoaded && !store.shareList.some((share) => share.shareId === item.shareId));
 	return (
 		<div className="drive not-prose">
 			<div className="drive-toolbar">
@@ -195,50 +206,36 @@ const AssetDriveShareBody = observer(function AssetDriveShareBody({ service, sto
 				<span className="drive-partition">
 					<span className="drive-partition-label">Share service</span>
 					<span className="doc-badge-outline" {...(store.status.code === 0 ? { 'data-primary': true } : {})} title={store.status.message}>{store.status.code === 0 ? 'answers' : store.status.code === 1 ? 'asking' : 'out of reach'}</span>
-					{isSignedIn ? (
-						<button type="button" className="doc-button-icon" aria-label="Ask the share service again" disabled={store.isLoading} onClick={() => void store.listLoad(api)}><RefreshCw size={12} className={store.isLoading ? 'doc-spin' : ''} aria-hidden="true" /></button>
-					) : <button type="button" className="doc-button" data-primary onClick={() => void authStore.signInOpen(providerRef, { reason: 'The temporary pages are published as the account signed in.' })}>Sign in</button>}
+					{isSignedIn ? <button type="button" className="doc-button-icon" aria-label="Ask the share service again" disabled={store.isLoading} onClick={() => void store.listLoad(api)}><RefreshCw size={12} className={store.isLoading ? 'doc-spin' : ''} aria-hidden="true" /></button> : null}
 				</span>
-			</div>
-			<div className="drive-share-new">
-				<div className="drive-section-title">A new temporary page</div>
-				<div className="drive-note">Anyone with its link can open it and download what the groups chosen hold, without signing in, until it is revoked. What is encrypted stays encrypted: a reader needs its password.</div>
-				<div className="drive-check-list">
-					{groupChoiceList.length === 0 ? <span className="drive-note">The drive has no group yet.</span> : null}
-					{groupChoiceList.map((group) => (
-						<label key={group.key} className="drive-check">
-							<input type="checkbox" checked={store.draft.groupKeyList.includes(group.key)} disabled={store.draft.isPending} onChange={() => store.draftGroupToggle(group.key)} />
-							<span>{group.name}</span>
-						</label>
-					))}
-				</div>
-				<div className="drive-manage-row">
-					<input className="drive-input" aria-label="Title of the page" placeholder={titleDefaultGet(store, model)} value={store.draft.title} disabled={store.draft.isPending} onChange={(event) => store.draftSet('title', event.target.value)} />
-					<button type="button" className="doc-button" data-primary disabled={Boolean(draftProblem) || store.draft.isPending} title={draftProblem} onClick={() => void publishRun()}>
-						{store.draft.isPending ? <LoaderCircle size={12} className="doc-spin" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}Publish
-					</button>
-				</div>
-				<div className="drive-message" {...(store.draft.message ? { 'data-error': true } : {})}>
-					{store.draft.progressText || store.draft.message || (store.draft.groupKeyList.length ? `${closure.groupKeyList.length + (store.draft.groupKeyList.includes(DRIVE_UNGROUPED_KEY) ? 1 : 0)} groups, ${closure.entryKeyList.length} uploads${limit ? `; at most ${driveSizeText(limit.shareSizeMax)} a page` : ''}` : '')}
-				</div>
+				{isSignedIn ? (
+					<button type="button" className="doc-button" data-primary onClick={() => store.newOpen()}><Plus size={12} aria-hidden="true" />New temporary page…</button>
+				) : <button type="button" className="doc-button" data-primary onClick={() => void authStore.signInOpen(providerRef, { reason: 'The temporary pages are published as the account signed in.' })}>Sign in</button>}
 			</div>
 			<div className="drive-share-list">
-				{isSignedIn && store.shareList.length === 0 && !store.isLoading ? <div className="drive-grid-empty">No temporary page yet.</div> : null}
+				{!isSignedIn ? <div className="drive-grid-empty">Sign in to see your temporary pages and publish one.</div> : null}
+				{isSignedIn && store.shareList.length === 0 && shareRecordedOnlyList.length === 0 && !store.isLoading ? (
+					<div className="drive-grid-empty">
+						<span>No temporary page yet. A temporary page puts groups of the drive at a link anyone can open, without signing in, until you revoke it.</span>
+						<button type="button" className="doc-button" onClick={() => store.newOpen()}><Plus size={12} aria-hidden="true" />New temporary page…</button>
+					</div>
+				) : null}
 				{store.shareList.map((share) => <DriveShareRow key={share.shareId} share={share} item={itemByShareId.get(share.shareId)} model={model} store={store} onRevoke={revokeRun} onRemove={removeRun} />)}
-				{model.shareList.filter((item) => isSignedIn && store.timeLoaded && !store.shareList.some((share) => share.shareId === item.shareId)).map((item) => (
+				{shareRecordedOnlyList.map((item) => (
 					<div key={item.key} className="drive-share">
 						<div className="drive-share-head"><span className="drive-share-title">{item.title || item.name}</span><span className="doc-badge-outline">not at the service</span></div>
+						<DriveShareGroupLine model={model} groupKeyList={item.groupKeyList} />
 						<div className="drive-share-meta">Recorded in the drive, unknown to the share service for this account (removed there, or published by another account).</div>
 					</div>
 				))}
 			</div>
 			<div className="drive-message" {...(store.isError ? { 'data-error': true } : {})}>{store.message}</div>
+			<DriveShareNewPopup store={store} model={model} limit={limit} titleDefault={titleDefaultGet(store, model)} problemOutside={!isSignedIn ? 'Sign in to publish.' : writeReason} onPublish={publishRun} />
 		</div>
 	);
 });
 
 const DriveShareRow = observer(function DriveShareRow({ share, item, model, store, onRevoke, onRemove }) {
-	const groupNameList = (item?.groupKeyList ?? []).map((key) => (key === DRIVE_UNGROUPED_KEY ? 'Not in a group' : model.groupByKey.get(key)?.name ?? key));
 	const isLive = share.state === 'ready' || share.state === 'deploying';
 	const copy = async () => {
 		try {
@@ -256,7 +253,7 @@ const DriveShareRow = observer(function DriveShareRow({ share, item, model, stor
 				<span className="doc-badge-outline" {...(share.state === 'ready' ? { 'data-primary': true } : {})}>{DRIVE_SHARE_STATE_TEXT[share.state] ?? share.state}</span>
 				{driveShareStateIsMoving(share.state) ? <LoaderCircle size={12} className="doc-spin" aria-hidden="true" /> : null}
 				<span className="drive-toolbar-gap" />
-				{share.state !== 'revoked' ? (store.confirm === `revoke:${share.shareId}` ? (
+				{share.state === 'revoking' ? null : share.state !== 'revoked' ? (store.confirm === `revoke:${share.shareId}` ? (
 					<>
 						<button type="button" className="doc-button" data-danger onClick={() => void onRevoke(share)}>Revoke the page</button>
 						<button type="button" className="doc-button" onClick={() => store.confirmSet('')}>Cancel</button>
@@ -272,12 +269,136 @@ const DriveShareRow = observer(function DriveShareRow({ share, item, model, stor
 					<a className="doc-button-icon" href={share.url} target="_blank" rel="noreferrer noopener" aria-label="Open the page"><ExternalLink size={12} aria-hidden="true" /></a>
 				</div>
 			) : null}
+			<DriveShareGroupLine model={model} groupKeyList={item?.groupKeyList} />
 			<div className="drive-share-meta">
-				{[groupNameList.length ? groupNameList.join(', ') : '', `${share.fileCount} files, ${driveSizeText(share.size)}`, share.timeCreated ? `made ${timeTextDisplay(share.timeCreated)}` : '', share.timeRevoked ? `revoked ${timeTextDisplay(share.timeRevoked)}` : '', share.state === 'deploying' ? 'CloudFront takes a few minutes' : '', share.message || '', item ? '' : 'not recorded in this drive'].filter(Boolean).join(' · ')}
+				{[`${share.fileCount} files sent, ${driveSizeText(share.size)} (the downloads, the page's list and its ciphers)`, share.timeCreated ? `made ${timeTextDisplay(share.timeCreated)}` : '', share.timeRevoked ? `revoked ${timeTextDisplay(share.timeRevoked)}` : '', share.state === 'deploying' ? 'CloudFront takes a few minutes' : '', share.message || '', item ? '' : 'not recorded in this drive'].filter(Boolean).join(' · ')}
 			</div>
 		</div>
 	);
 });
+
+// ---------- a new temporary page: a dialog ----------
+
+// every group once, after the group holding it (from the top down), then the uploads of no group
+function shareGroupChoiceListGet(model) {
+	const seen = new Set();
+	const list = [];
+	const walk = (key) => {
+		if (seen.has(key) || !model.groupByKey.has(key)) return;
+		seen.add(key);
+		list.push(key);
+		for (const member of model.groupByKey.get(key).memberEffectiveList) if (model.groupByKey.has(member)) walk(member);
+	};
+	model.rootGroupKeyList.forEach(walk);
+	[...model.groupByKey.keys()].forEach(walk);
+	if (model.ungroupedKeyList.length) list.push(DRIVE_UNGROUPED_KEY);
+	return list;
+}
+
+function shareEntrySummaryGet(model, entryKeyList) {
+	let size = 0;
+	let encryptedCount = 0;
+	for (const key of entryKeyList) {
+		const entry = model.entryByKey.get(key);
+		if (!entry) continue;
+		size += entry.descriptor.size ?? 0;
+		if (entry.descriptor.cipher) encryptedCount++;
+	}
+	return { count: entryKeyList.length, size, encryptedCount };
+}
+
+const groupNameOf = (model, key) => (key === DRIVE_UNGROUPED_KEY ? 'Not in a group' : model.groupByKey.get(key)?.name ?? key);
+const countText = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+
+// The dialog of a new temporary page: the groups of the drive as the grid shows them, a click
+// choosing one (a group inside a chosen one is marked included), the files that become public
+// listed under them, then the title.
+const DriveShareNewPopup = observer(function DriveShareNewPopup({ store, model, limit, titleDefault, problemOutside, onPublish }) {
+	const { draft } = store;
+	const chosenList = draft.groupKeyList;
+	const closure = driveClosureGet(model, chosenList);
+	const closureGroupSet = new Set(closure.groupKeyList);
+	const summary = shareEntrySummaryGet(model, closure.entryKeyList);
+	const markByKey = {};
+	const cellList = shareGroupChoiceListGet(model).map((key) => {
+		const isChosen = chosenList.includes(key);
+		const isIncluded = !isChosen && closureGroupSet.has(key);
+		if (isChosen) markByKey[key] = 'chosen';
+		else if (isIncluded) markByKey[key] = 'included';
+		const own = shareEntrySummaryGet(model, driveClosureGet(model, [key]).entryKeyList);
+		const holderKey = isIncluded ? chosenList.find((one) => driveClosureGet(model, [one]).groupKeyList.includes(key)) : '';
+		return {
+			key,
+			isGroup: true,
+			name: groupNameOf(model, key),
+			look: { ...driveEntryLookGet({ kind: 'group' }), ...(key === DRIVE_UNGROUPED_KEY ? { tone: 'slate' } : {}) },
+			note: isIncluded ? `with ${groupNameOf(model, holderKey)}` : `${countText(own.count, 'file', 'files')} · ${driveSizeText(own.size)}`,
+			isMissing: false,
+			actionText: isChosen ? 'on the page, click to leave it out' : 'click to put it on the page',
+		};
+	});
+	const isOverLimit = Boolean(limit?.shareSizeMax) && summary.size > limit.shareSizeMax;
+	const problem = problemOutside || (chosenList.length === 0 ? 'Choose at least one group.' : summary.count === 0 ? 'The groups chosen hold no file.' : isOverLimit ? `More than a page may hold (${driveSizeText(limit.shareSizeMax)}).` : '');
+	const summaryText = summary.count ? `${countText(summary.count, 'file', 'files')}, ${driveSizeText(summary.size)}${summary.encryptedCount ? `, ${summary.encryptedCount} encrypted` : ''}` : '';
+	return (
+		<PanelPopup panelId="assetDriveShareNew" title="New temporary page" isOpen={store.isNewOpen} onClose={() => store.newClose()} className="drive-popup is-wide" bodyClassName="drive-popup-body">
+			<form className="drive-form drive-share-form" onSubmit={(event) => { event.preventDefault(); if (!problem && !draft.isPending) void onPublish(); }}>
+				<div className="drive-note">The page gets a link of its own. Anyone with the link can open it and download what it holds, without signing in, until you revoke it. What was uploaded encrypted stays encrypted: a reader needs its password.</div>
+				<div className="drive-field">
+					<span className="drive-field-title">1. The groups on the page</span>
+					<span className="drive-field-label">Click a group to put it on the page, click again to leave it out. A group brings the groups inside it.</span>
+					<div className="drive-share-pick">
+						<DriveGrid cellList={cellList} cellSize={96} markByKey={markByKey} emptyText="The drive has no group yet: make one on the page of the drive." onActivate={(cell) => { if (!draft.isPending) store.draftGroupToggle(cell.key); }} />
+					</div>
+				</div>
+				<div className="drive-field">
+					<span className="drive-field-title">2. What becomes public{summaryText ? <span className="drive-field-label">{summaryText}{limit?.shareSizeMax ? ` (a page holds at most ${driveSizeText(limit.shareSizeMax)})` : ''}</span> : null}</span>
+					{summary.count === 0 ? <div className="drive-share-public-empty">{chosenList.length ? 'The groups chosen hold no file.' : 'Nothing yet: choose a group above.'}</div> : (
+						<ul className="drive-share-public">
+							{closure.entryKeyList.map((key) => {
+								const entry = model.entryByKey.get(key);
+								if (!entry) return null;
+								return (
+									<li key={key}>
+										<DriveIcon look={driveEntryLookGet(entry)} size={14} />
+										<span className="drive-share-public-name">{entry.name}</span>
+										{entry.descriptor.cipher ? <span className="drive-share-public-lock" title={`encrypted: ${entry.descriptor.cipher.name}`}><Lock size={11} aria-hidden="true" />needs its password</span> : null}
+										<span className="drive-share-public-size">{driveSizeText(entry.descriptor.size)}</span>
+									</li>
+								);
+							})}
+						</ul>
+					)}
+				</div>
+				<label className="drive-field">
+					<span className="drive-field-title">3. Its title, at the top of the page</span>
+					<input className="drive-input" placeholder={titleDefault} value={draft.title} disabled={draft.isPending} onChange={(event) => store.draftSet('title', event.target.value)} />
+				</label>
+				<div className="drive-button-row">
+					<button type="submit" className="doc-button" data-primary disabled={Boolean(problem) || draft.isPending} title={problem}>
+						{draft.isPending ? <LoaderCircle size={12} className="doc-spin" aria-hidden="true" /> : <Send size={12} aria-hidden="true" />}Publish
+					</button>
+					<button type="button" className="doc-button" disabled={draft.isPending} onClick={() => store.newClose()}>Cancel</button>
+					<span className="drive-message" {...(draft.message || (problem && chosenList.length) ? { 'data-error': true } : {})}>{draft.progressText || draft.message || (chosenList.length ? problem : '')}</span>
+				</div>
+			</form>
+		</PanelPopup>
+	);
+});
+
+// the groups a page shows, as small group marks
+function DriveShareGroupLine({ model, groupKeyList = [] }) {
+	if (!groupKeyList?.length) return null;
+	return (
+		<div className="drive-share-group-list" aria-label="The groups on the page">
+			{groupKeyList.map((key) => (
+				<span key={key} className="drive-share-group" {...(model.groupByKey.has(key) || key === DRIVE_UNGROUPED_KEY ? {} : { 'data-missing': true })}>
+					<Layers size={12} aria-hidden="true" />{groupNameOf(model, key)}
+				</span>
+			))}
+		</div>
+	);
+}
 
 function titleDefaultGet(store, model) {
 	const titleSet = new Set([...store.shareList.map((share) => share.title), ...model.shareList.map((share) => share.title)]);

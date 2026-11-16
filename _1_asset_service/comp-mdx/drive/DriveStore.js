@@ -1,30 +1,31 @@
-import { makeAutoObservable, runInAction } from 'mobx';
+import { makeAutoObservable, observable, runInAction } from 'mobx';
 
 // The state of one block of a drive while it is on the page (doc/README.md#the-groups-view): where
-// each section of the block is (the groups entered), the cell chosen, the dialog open, the drag,
-// and the last action. It is the block's (useCompStateStore): it survives the block mounting again
-// (the document entering edit mode) and is lost with the page. Passwords typed here are memory
-// only, and dropped after the action they were typed for.
+// each section of the block is (the groups entered), the popover open at a cell, what each cell is
+// doing (a download and its steps), the dialogs open, the drag, and the last action. It is the
+// block's (useCompStateStore): it survives the block mounting again (the document entering edit
+// mode) and is lost with the page. A password is typed in its popover and never kept here.
 export class DriveStore {
 	// the groups entered in each section, from where the section starts: { [sectionId]: [key] }
 	pathBySection = {};
-	keySelected = '';
-	sectionSelected = '';
+	// the popover open at a cell: kind '' (none) | password | menu | rename | group | delete; anchor
+	// the element it stands against (a cell, its ⋯ button, a node of the map)
+	popover = { kind: '', key: '', sectionId: '', anchor: null };
+	// what a cell is doing: { [key]: { text, isPending, isError } }
+	progressByKey = {};
+	// the dialog of the details of a cell ('' none), and the section it was opened from
+	detailKey = '';
+	detailSectionId = '';
 	// the edit controls outside the edit mode of the document, for a drive the reader owns (a
 	// partition at a storage point, written on a built page too)
 	isManaging = false;
 	upload = { isOpen: false, pendingList: [], folderMode: 'zip', cipherKey: '', param: {}, storagePreference: '', partition: '', groupKeyList: [], isPending: false, progressText: '', message: '' };
 	groupNew = { isOpen: false, name: '', description: '', parentKey: '', partition: '', isPending: false, message: '' };
-	// the question open: 'remove:{key}', 'leave:{groupKey}:{key}'
-	confirm = '';
-	download = { key: '', param: {}, isPending: false, progressText: '', message: '', isError: false };
 	action = { isPending: false, message: '', isError: false };
 	drag = { keyDragged: '', keyOver: '', sectionId: '' };
-	// the group a cell is being added to (the menu "Add to a group")
-	memberAddKey = '';
 
 	constructor() {
-		makeAutoObservable(this);
+		makeAutoObservable(this, { popover: observable.ref });
 	}
 
 	pathGet(sectionId) {
@@ -33,58 +34,46 @@ export class DriveStore {
 
 	pathSet(sectionId, keyList) {
 		this.pathBySection = { ...this.pathBySection, [sectionId]: keyList };
-		this.keySelected = '';
-		this.confirm = '';
+		this.popoverClose();
 	}
 
-	select(sectionId, key) {
-		const isSame = this.keySelected === key && this.sectionSelected === sectionId;
-		this.keySelected = isSame ? '' : key;
-		this.sectionSelected = sectionId;
-		this.confirm = '';
-		this.memberAddKey = '';
-		if (this.download.key !== this.keySelected) this.download = { key: this.keySelected, param: {}, isPending: false, progressText: '', message: '', isError: false };
+	// ---------- a cell ----------
+
+	popoverOpen(kind, key, sectionId, anchor) {
+		this.popover = { kind, key, sectionId, anchor };
 	}
 
-	selectClear() {
-		this.keySelected = '';
-		this.confirm = '';
-		this.memberAddKey = '';
+	// a wrong password said in the prompt goes with it
+	popoverClose() {
+		if (!this.popover.kind) return;
+		if (this.popover.kind === 'password' && this.progressByKey[this.popover.key]?.isError) this.progressSet(this.popover.key, null);
+		this.popover = { kind: '', key: '', sectionId: '', anchor: null };
+	}
+
+	progressSet(key, progress) {
+		const next = { ...this.progressByKey };
+		if (progress) next[key] = progress;
+		else delete next[key];
+		this.progressByKey = next;
+	}
+
+	detailOpen(key, sectionId = '') {
+		this.detailKey = key;
+		this.detailSectionId = sectionId;
+		this.popoverClose();
+	}
+
+	detailClose() {
+		this.detailKey = '';
 	}
 
 	manageSet(isManaging) {
 		this.isManaging = isManaging;
-		this.confirm = '';
-	}
-
-	confirmSet(confirm) {
-		this.confirm = confirm;
-	}
-
-	memberAddKeySet(key) {
-		this.memberAddKey = key;
+		this.popoverClose();
 	}
 
 	actionSet(action) {
 		this.action = { isPending: false, message: '', isError: false, ...action };
-	}
-
-	// ---------- download ----------
-
-	downloadParamSet(id, value) {
-		this.download = { ...this.download, param: { ...this.download.param, [id]: value }, message: '', isError: false };
-	}
-
-	downloadProgress(progressText) {
-		this.download = { ...this.download, progressText };
-	}
-
-	downloadStart() {
-		this.download = { ...this.download, isPending: true, progressText: '', message: '', isError: false };
-	}
-
-	downloadEnd(result) {
-		this.download = { ...this.download, isPending: false, progressText: '', message: result.code === 0 ? 'Downloaded.' : result.message, isError: result.code !== 0, param: result.code === 0 ? {} : this.download.param };
 	}
 
 	// ---------- upload ----------
@@ -115,10 +104,6 @@ export class DriveStore {
 
 	uploadProgress(progressText) {
 		this.upload = { ...this.upload, progressText };
-	}
-
-	uploadMessageSet(message) {
-		this.upload = { ...this.upload, message, isPending: false, progressText: '' };
 	}
 
 	// one upload after the other: a write of a frontend object waits for the one before
@@ -172,6 +157,7 @@ export class DriveStore {
 
 	dragStart(sectionId, key) {
 		this.drag = { keyDragged: key, keyOver: '', sectionId };
+		this.popoverClose();
 	}
 
 	dragOver(key) {
@@ -188,7 +174,6 @@ export class DriveStore {
 		const result = await run();
 		runInAction(() => {
 			this.action = { isPending: false, message: result.code === 0 ? messageDone : result.message, isError: result.code !== 0 };
-			this.confirm = '';
 		});
 		return result;
 	}

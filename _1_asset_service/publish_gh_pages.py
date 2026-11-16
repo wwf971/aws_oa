@@ -1,10 +1,10 @@
-# publish the doc page of the drive (site-page/, made by script-page/page-create.mjs)
-# as the GitHub Pages of this repository: built by react-doc into one html file,
+# publish the doc page of the drive (the doc page of the deployment, made for the build in a
+# temporary folder by site_page.py and removed after) as the GitHub Pages of this repository: built by react-doc into one html file,
 # placed on the branch gh-pages as its only commit. each publish replaces the
 # branch, so the history of the repository keeps no old builds (one is ~7 MB).
 #
-#   python3 publish_gh_pages.py                     build site-page/ and push it
-#   python3 publish_gh_pages.py --page DIR          another doc page
+#   python3 publish_gh_pages.py                     build the doc page of the deployment and push it
+#   python3 publish_gh_pages.py --page DIR          another doc page folder
 #   python3 publish_gh_pages.py --pages-enable      also turn GitHub Pages on (gh-pages, /),
 #                                                   by the gh cli, when it is off
 #
@@ -26,6 +26,7 @@ DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
 from config_gen import config_load, react_doc_dir_get  # noqa: E402
+from site_page import site_page_made  # noqa: E402
 
 BRANCH = "gh-pages"
 
@@ -36,22 +37,29 @@ def run(argument_list, cwd=None, is_output=False):
     return (result.stdout or "").strip() if is_output else ""
 
 
+def page_build(path_cli, dir_page, path_out):
+    print(f"building {dir_page} (react-doc build)...")
+    run(["node", str(path_cli), "build", str(dir_page), "--out", str(path_out)])
+
+
 def main():
     parser = argparse.ArgumentParser(description="publish the doc page of the drive to the gh-pages branch")
-    parser.add_argument("--page", default=str(DIR_SELF / "site-page"))
+    parser.add_argument("--page", help="a doc page folder (default: the doc page of the deployment, made for the build)")
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--pages-enable", action="store_true")
     args = parser.parse_args()
-    dir_page = Path(args.page).resolve()
-    if not (dir_page / ".doc-page").exists():
-        raise SystemExit(f"{dir_page} is no doc page: make it with script-page/page-create.mjs")
+    if args.page and not (Path(args.page).resolve() / ".doc-page").exists():
+        raise SystemExit(f"{args.page} is no doc page")
     dir_repo = Path(run(["git", "rev-parse", "--show-toplevel"], cwd=DIR_SELF, is_output=True))
     url_remote = run(["git", "remote", "get-url", args.remote], cwd=dir_repo, is_output=True)
     path_cli = react_doc_dir_get(config_load()) / "main" / "frontend" / "cli" / "doc-cli.js"
     dir_temp = Path(tempfile.mkdtemp(prefix="asset-gh-pages-"))
     try:
-        print(f"building {dir_page} (react-doc build)...")
-        run(["node", str(path_cli), "build", str(dir_page), "--out", str(dir_temp / "page.html")])
+        if args.page:
+            page_build(path_cli, Path(args.page).resolve(), dir_temp / "page.html")
+        else:
+            with site_page_made() as dir_page:
+                page_build(path_cli, dir_page, dir_temp / "page.html")
         dir_branch = dir_temp / "branch"
         dir_branch.mkdir()
         shutil.copyfile(dir_temp / "page.html", dir_branch / "index.html")

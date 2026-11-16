@@ -1,15 +1,19 @@
 // Makes the doc page of a deployment (doc/README.md#a-drive-in-the-cloud): a drive kept at the
 // storage service of aws-utils for the person signed in, its temporary pages at the share service of
 // this sub-project, and the account of the user pool. The values come from the config_gen.yaml the
-// ensure scripts of the backends wrote; they are the deployment's own, so the page is written where
-// git does not look (site-page/ of this folder by default).
+// ensure scripts of the backends wrote.
+//
+// The page is made when it is needed and removed after (site_page.py: the deploy scripts build it
+// in a temporary folder; script-page/site-dev.mjs serves one while it runs). It is the same page
+// every time: the account and the drive are made with the ids recorded in this sub-project's
+// config_gen.yaml (site_page), which the first run records. The data of every account is filed at
+// the storage service under the id of the drive, so those ids are what must be kept, not a folder.
 //
 //   cd {react-doc}/main/frontend
-//   node --import tsx --import ./src/lib/node-test-register.js {this folder}/page-create.mjs [--out DIR] [--aws-oa DIR] [--react-doc DIR]
-//   node cli/doc-cli.js dev {the folder made}                       to try it
-//   python3 ensure_frontend.py --site {the folder made}             to publish it (aws_oa/_1_asset_service)
+//   node --import tsx --import ./src/lib/node-test-register.js {this folder}/page-create.mjs --out DIR [--aws-oa DIR] [--react-doc DIR]
 //
-//   --out DIR      the folder of the doc page (default site-page/ beside this folder); it must hold no doc page yet
+//   --out DIR      the folder of the doc page, which must hold no doc page yet; its name is the alias
+//                  of the page in links (site-page, as the deploy scripts name it)
 //   --aws-oa DIR   the repository of the backends (default the one this folder is in): _0_auth_cognito,
 //                  _5_doc_storage and _1_asset_service, each with its config_gen.yaml
 import fs from 'node:fs';
@@ -18,6 +22,21 @@ import { DIR_PACKAGE, argMapRead, cipherSourceListRead, pageApiOpen, reactDocDir
 
 const POINT_ID = 'cloud';
 const TYPE_DRIVE = 'asset-site.drive';
+// the ids of the objects of the page, in the config_gen.yaml of this sub-project
+const CONFIG_GEN_KEY_SITE = 'site_page';
+
+// { file, configGen, idAccount, idDrive }: what the first run recorded, '' before it
+function siteIdRead(yaml, dirAwsOa) {
+	const file = path.join(dirAwsOa, '_1_asset_service', 'config_gen.yaml');
+	const configGen = fs.existsSync(file) ? yaml.parse(fs.readFileSync(file, 'utf-8')) ?? {} : {};
+	const site = configGen[CONFIG_GEN_KEY_SITE] ?? {};
+	return { file, configGen, idAccount: String(site.account_object_id ?? ''), idDrive: String(site.drive_object_id ?? '') };
+}
+
+function siteIdWrite(yaml, siteId, idAccount, idDrive) {
+	const configGen = { ...siteId.configGen, [CONFIG_GEN_KEY_SITE]: { account_object_id: idAccount, drive_object_id: idDrive } };
+	fs.writeFileSync(siteId.file, yaml.stringify(configGen));
+}
 
 function deployValueRead(yaml, dirAwsOa) {
 	const genRead = (dirSub) => {
@@ -42,10 +61,13 @@ async function main() {
 	const argMap = argMapRead(process.argv.slice(2));
 	const dirReactDoc = reactDocDirGet(argMap);
 	const reactDoc = await reactDocLoad(dirReactDoc);
-	const dirOut = path.resolve(argMap.out ?? path.join(DIR_PACKAGE, 'site-page'));
+	if (typeof argMap.out !== 'string') throw new Error('--out DIR: the folder to make the page in (the deploy scripts and site-dev.mjs name a temporary one)');
+	const dirOut = path.resolve(argMap.out);
 	const dirMeta = path.join(dirOut, '.doc-page');
 	if (fs.existsSync(dirMeta)) throw new Error(`${dirOut} holds a doc page already: name another folder, or remove it first`);
-	const value = deployValueRead(reactDoc.yaml, path.resolve(argMap['aws-oa'] ?? path.join(DIR_PACKAGE, '..')));
+	const dirAwsOa = path.resolve(argMap['aws-oa'] ?? path.join(DIR_PACKAGE, '..'));
+	const value = deployValueRead(reactDoc.yaml, dirAwsOa);
+	const siteId = siteIdRead(reactDoc.yaml, dirAwsOa);
 	const alias = path.basename(dirOut).replace(/[^a-z0-9-]/gi, '-').toLowerCase();
 	fs.mkdirSync(dirMeta, { recursive: true });
 	const packageDir = path.relative(dirMeta, DIR_PACKAGE).split(path.sep).join('/') || '.';
@@ -100,16 +122,21 @@ async function main() {
 	storageFileWrite('frontend:0');
 	const api = pageApiOpen(reactDoc, dirOut, dirReactDoc);
 	try {
-		const objectCreate = async (typeId, name, description, metadata) => {
-			const created = await api.request('object-frontend/create', { docPageAlias: api.docPageAlias, typeId, name, description });
+		// an object with the id recorded (the same object again), or a new one
+		const objectCreate = async (typeId, name, description, metadata, id) => {
+			const created = await api.request('object-frontend/create', { docPageAlias: api.docPageAlias, typeId, name, description, ...(id ? { id } : {}) });
 			if (metadata) await api.request('object-frontend/meta/set', { id: created.id, metadata });
 			return created.id;
 		};
-		const idAccount = await objectCreate('aws-utils.auth-cognito', 'Account', 'signs people in with the Cognito user pool of this deployment', { auth: value.auth });
+		const idAccount = await objectCreate('aws-utils.auth-cognito', 'Account', 'signs people in with the Cognito user pool of this deployment', { auth: value.auth }, siteId.idAccount);
 		storageFileWrite(`frontend:${idAccount}`);
 		const idDrive = await objectCreate(TYPE_DRIVE, 'Drive', 'what the person signed in uploads, in groups; the temporary pages published from it', {
 			share: { url: value.shareUrl, authProvider: `frontend:${idAccount}` },
-		});
+		}, siteId.idDrive);
+		if (idAccount !== siteId.idAccount || idDrive !== siteId.idDrive) siteIdWrite(reactDoc.yaml, siteId, idAccount, idDrive);
+		// the partition cloud bound to the storage point now (its partition.yaml), so the page reads
+		// what the storage service keeps for it before anything is written
+		await api.request('object-frontend/partition/create', { id: idDrive, partition: 'cloud', storagePoint: POINT_ID });
 		for (const cipher of cipherSourceListRead()) {
 			await api.request('object-frontend/asset/create', { id: idDrive, kind: 'cipher', key: cipher.id, name: cipher.name, lang: 'js', text: cipher.text, partition: 'local' });
 		}
@@ -144,7 +171,7 @@ async function main() {
 		fs.writeFileSync(path.join(dirOut, 'pages.md'), [
 			'# Temporary Pages',
 			'',
-			'A temporary page shows the groups chosen to anyone with its link, without signing in, until it is revoked: a CloudFront distribution of its own, made by the share service. Publishing needs an account with the role `asset-service`. What is encrypted stays encrypted: a reader needs its password.',
+			'A temporary page puts groups of your drive at a link of its own: anyone with the link can open it and download what those groups hold, without signing in, until you revoke it. Your files themselves are on the page [Drive](~' + alias + '/README.md); here, **New temporary page…** chooses the groups to publish and shows which files become public. Publishing needs an account with the role `asset-service`. What was uploaded encrypted stays encrypted: a reader needs its password.',
 			'',
 			block(idDrive, 'share'),
 			'',
@@ -167,7 +194,7 @@ async function main() {
 			block(idAccount, 'admin'),
 			'',
 		].join('\n'));
-		process.stdout.write(`made ${dirOut}: the account frontend:${idAccount}, the drive frontend:${idDrive}\n`);
+		process.stdout.write(`made ${dirOut}: the account frontend:${idAccount}, the drive frontend:${idDrive}${siteId.idDrive ? '' : ` (recorded in ${siteId.file})`}\n`);
 	} finally {
 		api.close();
 	}

@@ -47,6 +47,7 @@ from aws_utils import (
     table_delete,
     table_ensure,
 )
+from aws_utils.script_util import denied_report, step_try
 from config_gen import (
     aws_client_make,
     cognito_gen_load,
@@ -626,15 +627,21 @@ def architecture_delete(config, names):
     apigw = aws_client_make(config, "apigatewayv2")
     cloudfront = aws_client_make(config, "cloudfront")
 
-    distribution_delete(cloudfront, names["cloudfront_comment"])
-    http_api_delete(apigw, names["http_api"])
-    lambda_delete(lambda_client, names["lambda_function"])
-    cloudfront_function_delete(cloudfront, names["cloudfront_function"])
-    oac_delete(cloudfront, names["cloudfront_oac"])
-    lambda_role_delete(iam, names["lambda_role"])
-    table_delete(dynamodb, names["table_asset_node"])
-    bucket_delete(s3, names["bucket_web"])
-    bucket_delete(s3, names["bucket_asset"])
+    # each resource on its own: a call denied to the deploy user is recorded and the rest goes on;
+    # the iam policy allowing what was denied is printed at the end (aws_utils.script_util)
+    step_try("delete the cloudfront distribution", distribution_delete, cloudfront, names["cloudfront_comment"],
+             action_also_list=["cloudfront:UpdateDistribution", "cloudfront:GetDistribution", "cloudfront:DeleteDistribution"])
+    step_try("delete the http api", http_api_delete, apigw, names["http_api"])
+    step_try("delete the lambda", lambda_delete, lambda_client, names["lambda_function"], action_also_list=["lambda:DeleteFunction"])
+    step_try("delete the cloudfront function", cloudfront_function_delete, cloudfront, names["cloudfront_function"], action_also_list=["cloudfront:DeleteFunction"])
+    step_try("delete the origin access control", oac_delete, cloudfront, names["cloudfront_oac"], action_also_list=["cloudfront:DeleteOriginAccessControl"])
+    step_try("delete the lambda role", lambda_role_delete, iam, names["lambda_role"],
+             action_also_list=["iam:ListRolePolicies", "iam:DeleteRolePolicy", "iam:DeleteRole"])
+    step_try("delete the asset-node table", table_delete, dynamodb, names["table_asset_node"], action_also_list=["dynamodb:DeleteTable"])
+    step_try("delete the web bucket", bucket_delete, s3, names["bucket_web"])
+    step_try("delete the asset bucket", bucket_delete, s3, names["bucket_asset"])
+    if denied_report():
+        sys.exit(2)
 
 
 # ----------------------------------------------------------------------- main

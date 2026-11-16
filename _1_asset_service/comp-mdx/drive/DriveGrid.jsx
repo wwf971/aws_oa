@@ -1,6 +1,6 @@
 import { observer } from 'mobx-react-lite';
 import {
-	File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo, Folder, FolderArchive, FolderLock, Layers, Lock,
+	Check, Ellipsis, File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo, Folder, FolderArchive, FolderLock, Layers, LoaderCircle, Lock,
 } from 'lucide-react';
 import { driveEntryLookGet, driveSizeText } from './DriveData.js';
 import './Drive.css';
@@ -34,57 +34,83 @@ export function driveCellViewGet(model, cell) {
 }
 
 // The grid of a place of the drive (doc/README.md#the-groups-view): near square cells, an icon
-// filling most of each and the name under it. A click chooses a cell, a double click (or Enter)
-// opens it: a group is entered, an upload is downloaded. Ordering by dragging is offered when the
-// cells can be moved (onMove): a drop places the cell before the one it is dropped on.
+// filling most of each and the name under it. A click on a cell is its action (onActivate: a
+// group entered, an upload downloaded, its password asked first when it is encrypted); its ⋯
+// button, a right click or the menu key open its menu (onMenu). What a cell is doing (a download,
+// its steps, a failure) shows under its name. Ordering by dragging is offered when the cells can
+// be moved (onMove): a drop places the cell before the one it is dropped on. A grid to choose
+// from (markByKey) marks a cell chosen, or included because a cell chosen holds it.
 //
-//   cellList    [{ key, isGroup, name, look, note, isMissing }]
-//   keySelected, onSelect(key), onOpen(cell), onMove?(key, indexTo), cellSize (px)
-export const DriveGrid = observer(function DriveGrid({ cellList, keySelected, onSelect, onOpen, onMove, cellSize = 112, emptyText = 'Nothing here yet.', drag }) {
+//   cellList    [{ key, isGroup, name, look, note, isMissing, actionText? }]
+//   onActivate(cell, element), onMenu(cell, element), progressByKey, keyActive (the cell a popover
+//   stands at), onMove?(key, indexTo), cellSize (px), markByKey { [key]: 'chosen' | 'included' }
+export const DriveGrid = observer(function DriveGrid({ cellList, onActivate, onMenu, progressByKey = {}, keyActive = '', onMove, cellSize = 112, emptyText = 'Nothing here yet.', drag, markByKey }) {
 	if (cellList.length === 0) return <div className="drive-grid-empty">{emptyText}</div>;
 	const isMovable = typeof onMove === 'function';
 	return (
-		<div className="drive-grid" role="listbox" aria-label="The items" style={{ '--drive-cell-size': `${cellSize}px` }}>
-			{cellList.map((cell, index) => (
-				<div
-					key={cell.key}
-					role="option"
-					tabIndex={0}
-					aria-selected={cell.key === keySelected}
-					className={`drive-cell${cell.isGroup ? ' is-group' : ''}${cell.isMissing ? ' is-missing' : ''}${drag?.keyOver === cell.key && drag.keyDragged !== cell.key ? ' is-drop-before' : ''}${drag?.keyDragged === cell.key ? ' is-dragged' : ''}`}
-					title={[cell.name, cell.look.typeText, cell.note].filter(Boolean).join(' · ')}
-					draggable={isMovable}
-					onClick={() => onSelect(cell.key)}
-					onDoubleClick={() => onOpen(cell)}
-					onKeyDown={(event) => {
-						if (event.key === 'Enter') onOpen(cell);
-						if (event.key === ' ') {
+		<div className="drive-grid" role="list" aria-label="The items" style={{ '--drive-cell-size': `${cellSize}px` }}>
+			{cellList.map((cell, index) => {
+				// a failure asked about in the popover at the cell is shown there, not twice
+				const progress = keyActive === cell.key && progressByKey[cell.key]?.isError ? undefined : progressByKey[cell.key];
+				const actionText = cell.actionText ?? (cell.isGroup ? 'open' : 'download');
+				const mark = markByKey?.[cell.key] ?? '';
+				return (
+					<div
+						key={cell.key}
+						role="listitem"
+						className={`drive-cell${cell.isGroup ? ' is-group' : ''}${cell.isMissing ? ' is-missing' : ''}${progress?.isPending ? ' is-busy' : ''}${keyActive === cell.key ? ' is-active' : ''}${drag?.keyOver === cell.key && drag.keyDragged !== cell.key ? ' is-drop-before' : ''}${drag?.keyDragged === cell.key ? ' is-dragged' : ''}${mark ? ` is-${mark}` : ''}`}
+						draggable={isMovable}
+						onContextMenu={onMenu ? (event) => {
 							event.preventDefault();
-							onSelect(cell.key);
-						}
-					}}
-					onDragStart={isMovable ? (event) => {
-						event.dataTransfer.effectAllowed = 'move';
-						event.dataTransfer.setData('text/plain', cell.key);
-						drag?.start(cell.key);
-					} : undefined}
-					onDragOver={isMovable && drag?.keyDragged ? (event) => {
-						event.preventDefault();
-						drag.over(cell.key);
-					} : undefined}
-					onDrop={isMovable && drag?.keyDragged ? (event) => {
-						event.preventDefault();
-						const keyDragged = drag.keyDragged;
-						drag.end();
-						if (keyDragged && keyDragged !== cell.key) onMove(keyDragged, index);
-					} : undefined}
-					onDragEnd={isMovable ? () => drag?.end() : undefined}
-				>
-					<span className="drive-cell-icon"><DriveIcon look={cell.look} size={Math.round(cellSize * 0.42)} /></span>
-					<span className="drive-cell-name">{cell.name}</span>
-					<span className="drive-cell-note">{cell.note}</span>
-				</div>
-			))}
+							onMenu(cell, event.currentTarget);
+						} : undefined}
+						onDragStart={isMovable ? (event) => {
+							event.dataTransfer.effectAllowed = 'move';
+							event.dataTransfer.setData('text/plain', cell.key);
+							drag?.start(cell.key);
+						} : undefined}
+						onDragOver={isMovable && drag?.keyDragged ? (event) => {
+							event.preventDefault();
+							drag.over(cell.key);
+						} : undefined}
+						onDrop={isMovable && drag?.keyDragged ? (event) => {
+							event.preventDefault();
+							const keyDragged = drag.keyDragged;
+							drag.end();
+							if (keyDragged && keyDragged !== cell.key) onMove(keyDragged, index);
+						} : undefined}
+						onDragEnd={isMovable ? () => drag?.end() : undefined}
+					>
+						<button
+							type="button"
+							className="drive-cell-main"
+							title={[cell.name, cell.look.typeText, cell.note].filter(Boolean).join(' · ')}
+							aria-label={`${cell.name}: ${actionText}`}
+							{...(markByKey ? { 'aria-pressed': mark === 'chosen' } : {})}
+							onClick={(event) => onActivate(cell, event.currentTarget.parentElement)}
+							onKeyDown={(event) => {
+								if (onMenu && (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) {
+									event.preventDefault();
+									onMenu(cell, event.currentTarget.parentElement);
+								}
+							}}
+						>
+							<span className="drive-cell-icon">
+								<DriveIcon look={cell.look} size={Math.round(cellSize * 0.42)} />
+								{mark ? <span className="drive-cell-check" title={mark === 'chosen' ? 'chosen' : 'included: a group chosen holds it'}><Check size={Math.max(12, Math.round(cellSize * 0.14))} strokeWidth={3} aria-hidden="true" /></span> : null}
+								{progress?.isPending ? <span className="drive-cell-busy"><LoaderCircle size={Math.round(cellSize * 0.22)} className="doc-spin" aria-hidden="true" /></span> : null}
+							</span>
+							<span className="drive-cell-name">{cell.name}</span>
+							<span className="drive-cell-note" {...(progress?.isError ? { 'data-error': true } : {})} title={progress?.text || ''}>{progress?.text || cell.note}</span>
+						</button>
+						{onMenu ? (
+							<button type="button" className="drive-cell-more" aria-label={`More for ${cell.name}`} title="Details, and what can be done" onClick={(event) => onMenu(cell, event.currentTarget)}>
+								<Ellipsis size={14} aria-hidden="true" />
+							</button>
+						) : null}
+					</div>
+				);
+			})}
 			{isMovable && drag?.keyDragged ? (
 				<div
 					className={`drive-cell-end${drag.keyOver === '~end' ? ' is-drop-before' : ''}`}

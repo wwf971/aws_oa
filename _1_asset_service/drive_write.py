@@ -13,9 +13,10 @@
 #   python3 drive_write.py share --username NAME --group NAME [--title TITLE]
 #       a temporary page of a group (doc/share-contract.md), recorded in the drive
 #
-#   --page DIR   the doc page whose drive is written (default site-page/, made by
-#                script-page/page-create.mjs): its drive object, the partition its
-#                type binds to the storage point, the space of that point
+#   --page DIR   the doc page whose drive is written: its drive object, the partition
+#                its type binds to the storage point, the space of that point (default:
+#                the doc page of the deployment, made for the run by site_page.py and
+#                removed after; its drive keeps the id recorded in config_gen.yaml)
 #
 # how: the storage service and the share service are asked through their own
 # lambda functions, with the identity of the account (its sub and its groups,
@@ -43,6 +44,7 @@ import yaml  # noqa: E402
 
 from aws_utils import config_load  # noqa: E402
 from aws_utils.time_text_util import time_text_get  # noqa: E402
+from site_page import site_page_made  # noqa: E402
 
 DIR_PROJECT = DIR_SELF.parent
 BLOB_PART_SIZE_MAX = 32 * 1024 * 1024
@@ -530,13 +532,17 @@ def main():
     parser = argparse.ArgumentParser(description="write into the drive of an account, as the owner of the deployment")
     parser.add_argument("command", choices=["legacy", "upload", "share"])
     parser.add_argument("--username", required=True)
-    parser.add_argument("--page", default=str(DIR_SELF / "site-page"))
+    parser.add_argument("--page", help="a doc page folder (default: the doc page of the deployment, made for the run)")
     parser.add_argument("--dir", help="upload: the folder made by script-page/upload-prepare.mjs")
     parser.add_argument("--group", default="", help="upload: the group to put it in; share: the group to publish")
     parser.add_argument("--title", default="", help="share: the title of the page")
     args = parser.parse_args()
     try:
-        page = page_read(Path(args.page).resolve())
+        if args.page:
+            page = page_read(Path(args.page).resolve())
+        else:
+            with site_page_made() as dir_page:
+                page = page_read(dir_page)
         ctx = Context(args.username)
         print(f"the drive {page['name']} ({page['ownerRef']}), partition {page['partition']} of the space {page['space']}, as {args.username} ({' '.join(ctx.group_list)})")
         drive = Drive(ctx, page)
