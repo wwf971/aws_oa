@@ -3,5 +3,8 @@
 # boto3 is part of the lambda runtime.
 boto3>=1.34
 PyYAML>=6.0
+# only the scripts of _6_remote_code that run the service on this machine (test.py local,
+# local_serve.py): git in python. its lambdas get the same version (dep_build.py)
+dulwich==0.22.4
 # only the scripts of _2_local_es
 elasticsearch>=8,<9

@@ -1,0 +1,92 @@
+# code service config, example layer. authentic values go to config.0.yaml
+# (git-ignored). account-level config (aws credentials, region) lives in
+# /config/config.yaml + config.0.yaml.
+# cognito ids (user pool id, app client ids) and the user table name are not
+# configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
+# what the service is for: remote_code_req.md; how it is built: remote_code_impl.md.
+
+# unified name prefix of all aws resource instances of THIS service (table,
+# bucket, lambdas, roles, api, the site of its portal). resource names
+# terminate it with the '--' separator: {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. a bucket name is unique across ALL aws accounts and holds
+# lowercase letters, digits and hyphens only, so the prefix does too.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-remote-code
+
+remote_code:
+  access:
+    # the role an account must hold to use the service at all (-8, reason
+    # roleRequired, without it): a group of the user pool, which must exist
+    # there (groups of /_0_auth_cognito/config.yaml)
+    role: remote-code
+    # true: the service is used with MFA only. an account without an
+    # authenticator app is refused (-8 mfaSetupRequired), and so is a session
+    # that signed in before the app was turned on (-7 mfaSignInRequired),
+    # whether or not an account admin requires MFA of that account
+    is_mfa_required: true
+
+  git:
+    # the hosts a repository is fetched from. the service fetches from no
+    # other address: a url is typed by a person, and the worker must never
+    # reach an address somebody makes up
+    host_allow_list:
+      - github.com
+
+  # the limits answered by GET /status. they protect the bill of the aws
+  # account. sizes are in bytes
+  limit:
+    # how many repositories one account has, and the size of the zip of one
+    repo_count_max: 20
+    repo_size_max: 1073741824
+    # how many commits one account has; the files of one commit, unzipped
+    commit_count_max: 200
+    commit_size_max: 1073741824
+    commit_file_count_max: 100000
+    # how many parses and libraries one account has
+    parse_count_max: 400
+    library_count_max: 50
+    # how many imports one library has
+    library_import_count_max: 30
+    # how many actions of one account are open (queued or running) at once
+    action_open_count_max: 4
+    # how many ended actions one account keeps, with their logs: the oldest
+    # are dropped when a new one is made
+    action_keep_max: 200
+
+  data:
+    # how long a signed url to download a zip is valid
+    url_expire_sec: 300
+
+  # request rate limit of the http api, enforced by api gateway before the
+  # lambda runs: requests per second on average, and how many at once
+  throttle:
+    rate_limit: 20
+    burst_limit: 40
+
+  lambda:
+    # the api function: answers a request within what api gateway waits (30 sec)
+    api:
+      runtime: python3.12
+      memory_mb: 512
+      timeout_sec: 29
+    # the worker function: one action each (a repository fetched, a commit
+    # taken out, a commit parsed). timeout_sec is the longest an action may
+    # take (lambda allows 900); ephemeral_storage_mb is its work folder
+    # (/tmp), which holds a repository unzipped beside its zip
+    worker:
+      runtime: python3.12
+      memory_mb: 2048
+      timeout_sec: 900
+      ephemeral_storage_mb: 4096
+
+  # the portal: a doc page of react-doc made for the deployment
+  # (remote_code_impl.md#the-portal)
+  frontend:
+    # the react-doc checkout that makes and builds the page, relative to this folder
+    react_doc_dir: ../../react-doc
+    # the site of the portal (ensure_frontend.py): the price class of its
+    # cloudfront distribution. every class includes north america + europe;
+    # PriceClass_200 is the cheapest one that adds asia (tokyo included).
+    # other values: PriceClass_100, PriceClass_All
+    price_class: PriceClass_200

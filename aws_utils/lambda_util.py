@@ -10,6 +10,12 @@ import zipfile
 from base64 import b64encode
 from pathlib import Path
 
+# the size of /tmp of a function whose config names none
+EPHEMERAL_STORAGE_MB_DEFAULT = 512
+
+# the date of every entry of a deployment zip: the zip then depends on its content only
+ZIP_ENTRY_TIME = (2020, 1, 1, 0, 0, 0)
+
 TRUST_POLICY_LAMBDA = {
     "Version": "2012-10-17",
     "Statement": [
@@ -22,18 +28,36 @@ TRUST_POLICY_LAMBDA = {
 }
 
 
-def lambda_zip_build(dir_backend, path_list_extra=None):
+def lambda_zip_build(dir_backend, path_list_extra=None, dir_list_extra=None):
     """deployment zip of all *.py directly under dir_backend (boto3 comes
-    with the lambda runtime, no packaging of dependencies). path_list_extra:
-    additional files zipped in at the top level, e.g. a library file exposed
-    by another sub-project."""
+    with the lambda runtime). path_list_extra: additional files zipped in at
+    the top level, e.g. a library file exposed by another sub-project.
+    dir_list_extra: folders whose content is zipped in at the top level, each
+    file at its path below its folder: the packages a backend needs beyond the
+    runtime, installed into a folder for the platform of lambda (a
+    sub-project doing so: /_6_remote_code/dep_build.py). what an installer
+    leaves beside the code (__pycache__, the records of pip) is left out.
+    files are written in a fixed order with a fixed date, so the same content
+    gives the same zip, and lambda_function_ensure sees that nothing changed."""
     path_list = sorted(Path(dir_backend).glob("*.py"))
     for path_extra in path_list_extra or []:
         path_list.append(Path(path_extra))
+    entry_list = [(path, path.name) for path in path_list]
+    for dir_extra in dir_list_extra or []:
+        dir_extra = Path(dir_extra)
+        for path in sorted(dir_extra.rglob("*")):
+            name = path.relative_to(dir_extra).as_posix()
+            part_list = name.split("/")
+            if not path.is_file() or "__pycache__" in part_list or part_list[0].endswith(".dist-info") or part_list[0] == "bin":
+                continue
+            entry_list.append((path, name))
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        for path in path_list:
-            zip_file.write(path, path.name)
+        for path, name in entry_list:
+            info = zipfile.ZipInfo(name, ZIP_ENTRY_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zip_file.writestr(info, path.read_bytes())
     return buffer.getvalue()
 
 
@@ -63,10 +87,13 @@ def lambda_function_ensure(
     lambda_client, function_name, lambda_config, role_arn, env, zip_bytes, assume_wait_sec=120
 ):
     """lambda_config: {runtime, memory_mb, timeout_sec} block from sub-project
-    config. handler is fixed to lambda_function.lambda_handler.
+    config, and optionally ephemeral_storage_mb: the size of /tmp (512 when
+    absent, the least lambda gives). handler is fixed to
+    lambda_function.lambda_handler.
     assume_wait_sec: how long the creation is retried while lambda can not
     assume the role yet; a script that has just created the role passes
     several minutes."""
+    storage_mb = int(lambda_config.get("ephemeral_storage_mb") or EPHEMERAL_STORAGE_MB_DEFAULT)
     try:
         existing = lambda_client.get_function(FunctionName=function_name)
     except lambda_client.exceptions.ResourceNotFoundException:
@@ -85,6 +112,7 @@ def lambda_function_ensure(
                     Code={"ZipFile": zip_bytes},
                     Timeout=lambda_config["timeout_sec"],
                     MemorySize=lambda_config["memory_mb"],
+                    EphemeralStorage={"Size": storage_mb},
                     Environment={"Variables": env},
                 )["FunctionArn"]
                 print(f"lambda created: {function_name}")
@@ -108,9 +136,12 @@ def lambda_function_ensure(
     diff_keys = [key for key, value in conf_desired.items() if function_conf.get(key) != value]
     if env_current != env:
         diff_keys.append("Environment")
+    if int((function_conf.get("EphemeralStorage") or {}).get("Size") or EPHEMERAL_STORAGE_MB_DEFAULT) != storage_mb:
+        diff_keys.append("EphemeralStorage")
     if diff_keys:
         lambda_client.update_function_configuration(
-            FunctionName=function_name, Environment={"Variables": env}, **conf_desired
+            FunctionName=function_name, Environment={"Variables": env}, EphemeralStorage={"Size": storage_mb},
+            **conf_desired
         )
         lambda_client.get_waiter("function_updated_v2").wait(FunctionName=function_name)
         print(f"  configuration updated: {', '.join(diff_keys)}")
@@ -125,6 +156,23 @@ def lambda_function_ensure(
         lambda_client.get_waiter("function_updated_v2").wait(FunctionName=function_name)
         print("  code updated")
     return function_conf["FunctionArn"]
+
+
+def lambda_async_retry_ensure(lambda_client, function_name, retry_attempt_max=0, event_age_max_sec=300):
+    """how lambda treats an invocation of the function that does not wait for
+    it (InvocationType Event): how often a failed one is tried again (lambda
+    tries twice more when nothing is said), and how long an event may wait to
+    be delivered. a function that must run a piece of work once says 0."""
+    desired = {"MaximumRetryAttempts": int(retry_attempt_max), "MaximumEventAgeInSeconds": int(event_age_max_sec)}
+    try:
+        current = lambda_client.get_function_event_invoke_config(FunctionName=function_name)
+    except lambda_client.exceptions.ResourceNotFoundException:
+        current = {}
+    if all(current.get(key) == value for key, value in desired.items()):
+        print("  async invocation (retries, event age): ok")
+        return
+    lambda_client.put_function_event_invoke_config(FunctionName=function_name, **desired)
+    print(f"  async invocation: {retry_attempt_max} retries, events kept {event_age_max_sec} sec")
 
 
 def lambda_invoke_permission_ensure(lambda_client, function_name, region, account_id, api_id, statement_id="apigateway-invoke"):

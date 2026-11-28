@@ -36,6 +36,10 @@
 #   mfa_refusal_get(profile, claims)            -> None: served
 #                                                  (code, reason, message): refused
 #
+# a service that is used with MFA only, whatever the account
+# (/_6_remote_code), asks the same with is_required_by_service=True: every
+# account is then treated as one that must use MFA.
+#
 # the profile is read for every request, never from a cache, so an account
 # disabled or required to use MFA is refused at its very next request. the
 # MFA fields are written by the account service of _0_auth_cognito only.
@@ -271,7 +275,7 @@ def claims_auth_time_ms(claims):
         return 0
 
 
-def mfa_access_get(profile, claims):
+def mfa_access_get(profile, claims, is_required_by_service=False):
     """what the services make of the session of a token (the claims) of an
     account (its profile row): MFA_ACCESS_OK when the account need not use
     MFA, or its session passed it; MFA_ACCESS_SETUP_REQUIRED when it must and
@@ -280,34 +284,42 @@ def mfa_access_get(profile, claims):
     required, or before the app was turned on. a session signed in after both
     passed MFA: the pool asks the code at every sign-in of an account with the
     app on. auth_time is whole seconds, so a sign-in within the second of the
-    requirement counts as before it."""
-    if not profile.get("mfa_required"):
+    requirement counts as before it.
+    is_required_by_service: the service asking is used with MFA only, so the
+    account must use it there whether or not an admin requires it of the
+    account; the requirement then has no time of its own, and the session
+    only has to be younger than the app."""
+    is_required_of_account = bool(profile.get("mfa_required"))
+    if not is_required_of_account and not is_required_by_service:
         return MFA_ACCESS_OK
     time_enabled = profile.get("mfa_enabled_time") or 0
     if not time_enabled:
         return MFA_ACCESS_SETUP_REQUIRED
     time_auth = claims_auth_time_ms(claims)
-    if time_auth < (profile.get("mfa_required_time") or 0) or time_auth < time_enabled:
+    time_required = (profile.get("mfa_required_time") or 0) if is_required_of_account else 0
+    if time_auth < time_required or time_auth < time_enabled:
         return MFA_ACCESS_SIGN_IN_REQUIRED
     return MFA_ACCESS_OK
 
 
-def mfa_refusal_get(profile, claims):
+def mfa_refusal_get(profile, claims, is_required_by_service=False):
     """the MFA rule every service applies to a request, after the disabled
     check: None when the session is served, else (code, reason, message) to
-    answer as { code, message, data: { reason } }."""
-    access = mfa_access_get(profile, claims)
+    answer as { code, message, data: { reason } }. is_required_by_service: as
+    in mfa_access_get."""
+    access = mfa_access_get(profile, claims, is_required_by_service)
+    subject = "the account" if profile.get("mfa_required") or not is_required_by_service else "an account using this service"
     if access == MFA_ACCESS_SETUP_REQUIRED:
         return (
             CODE_NOT_ALLOWED,
             REASON_MFA_SETUP_REQUIRED,
-            "the account must use MFA: turn on an authenticator app",
+            f"{subject} must use MFA: turn on an authenticator app",
         )
     if access == MFA_ACCESS_SIGN_IN_REQUIRED:
         return (
             CODE_NOT_SIGNED_IN,
             REASON_MFA_SIGN_IN_REQUIRED,
-            "the account must use MFA: sign in again, with the code of the authenticator app",
+            f"{subject} must use MFA: sign in again, with the code of the authenticator app",
         )
     return None
 

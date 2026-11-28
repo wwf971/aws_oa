@@ -48,6 +48,8 @@ cognito:
         email: alice@example.com
         groups:
           - account-admin
+          # may use the code service (/_6_remote_code), which is used with MFA only
+          - remote-code
 
       - username: bob
         email: bob@example.com
@@ -80,6 +82,9 @@ cognito:
       # may use the doc storage service (/_5_doc_storage)
       - name: doc-storage
         description: May use the doc storage service
+      # may use the code service (/_6_remote_code): repositories, commits, parses, libraries
+      - name: remote-code
+        description: May use the code service (repositories, commits, parses, libraries); it is used with MFA only
 
     resource_servers:
       - identifier: api

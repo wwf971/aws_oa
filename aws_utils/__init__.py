@@ -42,6 +42,7 @@ from aws_utils.id_util import (
 )
 from aws_utils.lambda_util import (
     TRUST_POLICY_LAMBDA,
+    lambda_async_retry_ensure,
     lambda_delete,
     lambda_function_ensure,
     lambda_invoke_permission_ensure,
@@ -134,3 +135,20 @@ from aws_utils.script_util import (
 )
 # the description of an architecture for react-doc's DiagramAwsArchitecture (describe_architect.py of a sub-project)
 from aws_utils.describe_util import describe_main, description_merge, doc_block_write
+# cognito as a person uses it, and the throwaway users of test and check scripts
+from aws_utils.cognito_person_util import (
+    CognitoRefusal,
+    cognito_public_call,
+    mfa_turn_on,
+    password_make,
+    pool_user_get,
+    pool_user_make,
+    pool_user_parse,
+    session_refresh,
+    session_start,
+    session_start_mfa,
+    token_claims_get,
+    totp_code_build,
+    totp_code_fresh,
+    user_rows_delete,
+)
