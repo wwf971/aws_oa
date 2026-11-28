@@ -11,18 +11,63 @@ typeList:
     label: Asset drive
     description: files and folders, gathered in groups that may hold groups; encrypted and decrypted in the page; published as temporary download pages
     icon: hard-drive
-    assetKindList:
+    # its kinds (react-doc: main/doc_page_impl_type.md#kinds-of-data-items): an upload and a group have
+    # a schema, what DriveData.js writes (driveDescriptorBuild, driveGroupDataBuild); a write that does
+    # not fit is refused, a key left out is read as DriveData.js reads it
+    kindList:
       # what was uploaded: one file, or one folder (as it is, zipped, or encrypted into one file)
-      - { id: file, label: File, langList: [yaml], groupPath: entry }
-      - { id: folder, label: Folder, langList: [yaml], groupPath: entry }
-      # the bytes of an upload (the stored file, a part of a large one, a file of a folder kept as it is)
-      - { id: blob, label: Bytes, groupPath: blob, isIncomingRefused: true }
+      - id: file
+        label: File
+        content:
+          form: data
+          langList: [yaml]
+          schema:
+            type: object
+            properties:
+              fileName: { type: string }
+              contentType: { type: string }
+              size: { type: number, minimum: 0 }
+              timeUploaded: { type: string }
+              # where its bytes are: the blobs holding them, in order
+              stored: { type: object, properties: { size: { type: number }, blobList: { type: array, items: { type: object, properties: { key: { type: string }, size: { type: number } } } } } }
+              cipher: { type: object, properties: { id: { type: string }, name: { type: string } } }
+        groupPath: entry
+      - id: folder
+        label: Folder
+        content:
+          form: data
+          langList: [yaml]
+          schema:
+            type: object
+            properties:
+              folderName: { type: string }
+              mode: { enum: [raw, zip, cipher] }
+              size: { type: number, minimum: 0 }
+              entryCount: { type: [integer, "null"] }
+              timeUploaded: { type: string }
+              stored: { type: object, properties: { size: { type: number }, blobList: { type: array } } }
+              entryList: { type: array, items: { type: object, properties: { path: { type: string }, size: { type: number }, isDir: { type: boolean } } } }
+              cipher: { type: object, properties: { id: { type: string }, name: { type: string } } }
+        groupPath: entry
+      # the bytes of an upload (the stored file, a part of a large one, a file of a folder kept as it is):
+      # a file of any media type
+      - { id: blob, label: Bytes, content: bytes, groupPath: blob, isIncomingRefused: true }
       # a group: its description and its members in order (uploads and groups); groups form a DAG
-      - { id: group, label: Group, langList: [yaml], groupPath: group }
+      - id: group
+        label: Group
+        content:
+          form: data
+          langList: [yaml]
+          schema:
+            type: object
+            properties:
+              description: { type: string }
+              memberList: { type: array, items: { type: string } }
+        groupPath: group
       # a cipher: the source of an ES module encrypting and decrypting in the page (doc/README.md#ciphers)
-      - { id: cipher, label: Cipher, langList: [js], groupPath: cipher }
+      - { id: cipher, label: Cipher, content: { form: text, langList: [js] }, groupPath: cipher }
       # a temporary page published from groups (doc/share-contract.md): its link, its state
-      - { id: share, label: Temporary page, langList: [yaml], groupPath: share }
+      - { id: share, label: Temporary page, content: { form: data, langList: [yaml] }, groupPath: share }
     partitionList:
       - { id: example, label: Example, description: "the demonstration of the package: made-up files, and the ciphers", isDefault: true }
       - { id: playground, label: Playground, description: what is tried out, isGitIgnored: true }

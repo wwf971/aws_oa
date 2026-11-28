@@ -1,5 +1,5 @@
 # publish the doc page of the drive (the doc page of the deployment, made for the build in a
-# temporary folder by site_page.py and removed after) as the GitHub Pages of this repository: built by react-doc into one html file,
+# generated/run-* by site_page.py and removed after) as the GitHub Pages of this repository: built by react-doc into one html file,
 # placed on the branch gh-pages as its only commit. each publish replaces the
 # branch, so the history of the repository keeps no old builds (one is ~7 MB).
 #

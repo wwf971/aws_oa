@@ -3,6 +3,8 @@
 __pycache__/
 *.pyc
 node_modules/
+# what a script generates (a doc page made from a deployment: _1_asset_service/generated/): never kept
+generated/
 
 dist/
 build/

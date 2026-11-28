@@ -4,6 +4,7 @@
 # read-only. design: react-doc main/doc_page_impl_package.md#a-package-as-a-doc-page
 docEntry:
   title: "asset-service: a drive of groups"
+  titleShort: asset-service
   homeDoc: ~asset-service/doc/README.md
 source:
   file: ./source.yaml

@@ -1,6 +1,6 @@
 // Serves the doc page of the deployment while it runs (launch-dev aws-asset-service): the page made by
-// page-create.mjs in a temporary folder, `react-doc dev` on it, and the folder removed when the
-// server stops. The page is made anew each time from the config_gen.yaml of the backends and the ids
+// page-create.mjs in generated/site-page of this sub-project (ignored by git), `react-doc dev` on it,
+// and the folder removed when the server stops. The page is made anew each time from the config_gen.yaml of the backends and the ids
 // recorded in this sub-project's (site_page), so nothing of it is kept; what a person does in it is
 // kept at the storage service. What edit mode writes into the folder of the page goes with it: the
 // documents of the page are written by page-create.mjs, and changed there.
@@ -10,9 +10,8 @@
 // plain node: page-create.mjs is run as its header says (from react-doc's main/frontend, with tsx).
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { DIR_SCRIPT, argMapRead, reactDocDirGet } from './page-script-util.mjs';
+import { DIR_PACKAGE, DIR_SCRIPT, argMapRead, reactDocDirGet } from './page-script-util.mjs';
 
 const PORT_DEFAULT = 45192;
 
@@ -21,9 +20,8 @@ const dirReactDoc = reactDocDirGet(argMap);
 const port = String(argMap.port ?? PORT_DEFAULT);
 // one place for every run: the dev server keeps what it prepared for a page by its path, so the
 // next run starts faster. its name, site-page, is the alias of the page in its links
-const dirTemp = path.join(os.tmpdir(), 'asset-service-site-dev');
-const dirPage = path.join(dirTemp, 'site-page');
-const cleanup = () => fs.rmSync(dirTemp, { recursive: true, force: true });
+const dirPage = path.join(DIR_PACKAGE, 'generated', 'site-page');
+const cleanup = () => fs.rmSync(dirPage, { recursive: true, force: true });
 
 // a page left by a run that was killed
 cleanup();

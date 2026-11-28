@@ -12,6 +12,7 @@ rules:
       - backend/
       - share-page/
       - script-page/
+      - generated/
       - node_modules/
       - __pycache__/
       - "*.py"

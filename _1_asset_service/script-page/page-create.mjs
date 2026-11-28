@@ -3,17 +3,19 @@
 // this sub-project, and the account of the user pool. The values come from the config_gen.yaml the
 // ensure scripts of the backends wrote.
 //
-// The page is made when it is needed and removed after (site_page.py: the deploy scripts build it
-// in a temporary folder; script-page/site-dev.mjs serves one while it runs). It is the same page
+// The page is made when it is needed and removed after, always under generated/ of this sub-project,
+// which git ignores (site_page.py: the deploy scripts build it in generated/run-*/site-page;
+// script-page/site-dev.mjs serves generated/site-page while it runs). It is the same page
 // every time: the account and the drive are made with the ids recorded in this sub-project's
 // config_gen.yaml (site_page), which the first run records. The data of every account is filed at
 // the storage service under the id of the drive, so those ids are what must be kept, not a folder.
 //
 //   cd {react-doc}/main/frontend
-//   node --import tsx --import ./src/lib/node-test-register.js {this folder}/page-create.mjs --out DIR [--aws-oa DIR] [--react-doc DIR]
+//   node --import tsx --import ./src/lib/node-test-register.js {this folder}/page-create.mjs [--out DIR] [--aws-oa DIR] [--react-doc DIR]
 //
-//   --out DIR      the folder of the doc page, which must hold no doc page yet; its name is the alias
-//                  of the page in links (site-page, as the deploy scripts name it)
+//   --out DIR      the folder of the doc page, inside generated/ of this sub-project and holding no doc
+//                  page yet (default generated/site-page); its name is the alias of the page in links
+//                  (site-page, as the scripts name it)
 //   --aws-oa DIR   the repository of the backends (default the one this folder is in): _0_auth_cognito,
 //                  _5_doc_storage and _1_asset_service, each with its config_gen.yaml
 import fs from 'node:fs';
@@ -24,6 +26,8 @@ const POINT_ID = 'cloud';
 const TYPE_DRIVE = 'asset-site.drive';
 // the ids of the objects of the page, in the config_gen.yaml of this sub-project
 const CONFIG_GEN_KEY_SITE = 'site_page';
+// the one place a page of this sub-project is made: git ignores it (the root .gitignore of aws_oa)
+const DIR_GENERATED = path.join(DIR_PACKAGE, 'generated');
 
 // { file, configGen, idAccount, idDrive }: what the first run recorded, '' before it
 function siteIdRead(yaml, dirAwsOa) {
@@ -61,8 +65,8 @@ async function main() {
 	const argMap = argMapRead(process.argv.slice(2));
 	const dirReactDoc = reactDocDirGet(argMap);
 	const reactDoc = await reactDocLoad(dirReactDoc);
-	if (typeof argMap.out !== 'string') throw new Error('--out DIR: the folder to make the page in (the deploy scripts and site-dev.mjs name a temporary one)');
-	const dirOut = path.resolve(argMap.out);
+	const dirOut = path.resolve(typeof argMap.out === 'string' ? argMap.out : path.join(DIR_GENERATED, 'site-page'));
+	if (!dirOut.startsWith(DIR_GENERATED + path.sep)) throw new Error(`${dirOut}: the page is made inside ${DIR_GENERATED} only, which git ignores`);
 	const dirMeta = path.join(dirOut, '.doc-page');
 	if (fs.existsSync(dirMeta)) throw new Error(`${dirOut} holds a doc page already: name another folder, or remove it first`);
 	const dirAwsOa = path.resolve(argMap['aws-oa'] ?? path.join(DIR_PACKAGE, '..'));
@@ -111,11 +115,13 @@ async function main() {
 	const storageFileWrite = (providerRef) => fs.writeFileSync(path.join(dirMeta, 'asset-storage.yaml'), [
 		'# The storage points of this doc page (react-doc main/doc_page_impl_asset_storage.md#declaring-storage-points).',
 		'storagePointList:',
-		'  # the storage service of aws-utils, reached by the page itself as the person signed in to the auth provider',
+		'  # the storage service of aws-utils, reached by the page itself as the person signed in to the auth provider.',
+		'  # isNotifyEnabled: an upload made on another device shows at once (where the deployment of the',
+		'  # storage service has its notification channel; without it the page asks as before)',
 		`  - id: ${POINT_ID}`,
 		'    type: aws-utils.remote',
 		'    label: Cloud',
-		`    config: { url: ${JSON.stringify(value.storageUrl)} }`,
+		`    config: { url: ${JSON.stringify(value.storageUrl)}, isNotifyEnabled: true }`,
 		`    auth: { provider: ${JSON.stringify(providerRef)} }`,
 		'',
 	].join('\n'));

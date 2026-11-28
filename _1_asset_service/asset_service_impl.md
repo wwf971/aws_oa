@@ -192,7 +192,7 @@ ensure_architect.py --delete all    removes all of it (typed confirm-YYYYMMDD), 
                                     (the script waits, up to 30 minutes); --assume-prefix for an old prefix
 ensure_frontend.py                  builds share-page/ (react-doc build) -> template/index.html;  --template-file x.html instead
 ensure_frontend.py --refresh-shares also into share/{shareId}/index.html of every share still served (ready, deploying), then an invalidation of each
-ensure_frontend.py --site           the doc page of the deployment, made in a temporary folder (site_page.py), built ->
+ensure_frontend.py --site           the doc page of the deployment, made in generated/run-* (site_page.py), built ->
                                     index.html of the site, then an invalidation; the folder removed.  --site <dir> another
                                     doc page;  --site-file x.html
 publish_gh_pages.py                 the same page, made the same way, on the GitHub Pages of the repository: the branch gh-pages,

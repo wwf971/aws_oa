@@ -1,6 +1,3 @@
-# the doc page of the deployment is made where it is needed and removed after (site_page.py,
-# script-page/site-dev.mjs); one made here by hand (page-create.mjs --out site-page) is never kept
-site-page/
 # the example drive of the package is kept whole: its blobs too (the repository ignores *.zip)
 !.doc-page/**/*.zip
 # the partition of a drive kept out of git (type.yaml: isGitIgnored)

@@ -33,6 +33,8 @@ Every piece of a drive is an asset of its object, named by its key. **An upload 
 | `cipher` | js | the source of a cipher ([Ciphers](#ciphers)); its key is its id |
 | `share` | yaml | a temporary page published from groups ([Temporary pages](#temporary-pages)) |
 
+The kinds are declared in `type.yaml` as kinds of react-doc's registry (react-doc: `main/doc_page_impl_type.md#kinds-of-data-items`): `file`, `folder` and `group` with a schema of the keys above, `blob` as bytes of any media type, `cipher` as a text in js. A write that does not fit its kind is refused, at a storage point in the cloud as in the folders of a doc page.
+
 **Groups form a DAG, not a tree.** An upload may be in any number of groups, a group in any number of groups, and no group may hold itself through its members. A membership that would close a cycle is refused before it is written (`driveGroupMemberAddProblem`); one written by hand is left out when read, and reported. There is no folder of the drive: where an item lies on disk says nothing, and its name is the name of its record.
 
 <!--renderComp=DiagramText-->
@@ -192,7 +194,7 @@ A drive names its share service in its entry: `metadata.share { url, authProvide
 
 ## A drive in the cloud
 
-A doc page keeps its drive at the storage service of aws-utils by a type of its own binding a partition to its storage point, so the drive belongs to the person signed in: the same on every machine, on a built page too.
+A doc page keeps its drive at the storage service of aws-utils by a type of its own binding a partition to its storage point, so the drive belongs to the person signed in: the same on every machine, on a built page too. The point the generated page declares asks for notifications (`isNotifyEnabled: true`): where the deployment of the storage service has its channel, an upload or a change of a group made on another device shows in an open drive at once, and a tab does not read again what it wrote itself (`@react-doc/package/aws-utils/doc/storage-contract.md#notifications`).
 
 ```yaml
 # .doc-page/type.yaml of the doc page
@@ -204,7 +206,7 @@ typeList:
       - { id: local, label: This doc page }                                 # the ciphers
 ```
 
-`script-page/page-create.mjs` makes such a doc page from the deployments of the backends (their `config_gen.yaml`): an auth provider, the storage point, a drive with its ciphers and its share service, its cloud partition bound to the point, and the documents showing them. Nothing of the page is kept: it is generated, so it is **made where it is needed and removed after**, in a temporary folder named `site-page` (its alias in links). The values are the deployment's own and stay out of git with the `config_gen.yaml` they come from.
+`script-page/page-create.mjs` makes such a doc page from the deployments of the backends (their `config_gen.yaml`): an auth provider, the storage point, a drive with its ciphers and its share service, its cloud partition bound to the point, and the documents showing them. Nothing of the page is kept: it is generated, so it is **made where it is needed and removed after**, always under `generated/` of this folder, which git ignores: `generated/site-page` while `site-dev.mjs` serves it, `generated/run-*/site-page` for a script (the folder name `site-page` is its alias in links). The values are the deployment's own and stay out of git with the `config_gen.yaml` they come from.
 
 | what | how |
 | --- | --- |

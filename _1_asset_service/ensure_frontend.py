@@ -25,7 +25,7 @@
 #   python3 ensure_frontend.py --template-file x.html   place x.html as the share page instead
 #   python3 ensure_frontend.py --refresh-shares         also into the shares already published
 #   python3 ensure_frontend.py --site                   the doc page of the deployment -> the site (only the site):
-#                                                       made in a temporary folder (site_page.py), built, removed
+#                                                       made in generated/run-* (site_page.py), built, removed
 #   python3 ensure_frontend.py --site <doc page dir>    another doc page folder -> the site
 #   python3 ensure_frontend.py --site-file x.html       place x.html as the site's index.html
 
