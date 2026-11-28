@@ -10,7 +10,9 @@
 #                                          { code, message, data }, the cors header, no cookie,
 #                                          the user pool and the app clients of _0_auth_cognito
 #                the cors preflight        answered without a token: GET, POST, OPTIONS and the
-#                                          headers authorization, content-type
+#                                          headers authorization, content-type, x-client-instance-id
+#                the notification channel  (where the config turns it on) its websocket refuses a
+#                                          handshake without a ticket
 #                no token, a bad token     http 401, with the cors header
 #                what aws answers itself   the bodies that are not in the response format,
 #                                          because api gateway answers before the lambda runs
@@ -18,7 +20,10 @@
 #   resource   every resource, read back and held against what ensure_architect.py
 #              would make now from the config (describe / get calls only): the table, the
 #              bucket, the role with its trust and its policy, the lambda with its code and
-#              environment, the http api with its cors, authorizer, routes and rate limit.
+#              environment, the http api with its cors, authorizer, routes and rate limit;
+#              the notification channel: its table, its websocket api with its routes and
+#              stage, the permission to invoke the lambda (or that none of it is there, where
+#              the config turns it off).
 #              a difference means the stack was changed outside the scripts, or the config
 #              or the code changed since the last ensure: run ensure_architect.py.
 #
@@ -38,7 +43,9 @@ DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
 from aws_utils import (
+    PATH_CLIENT_INSTANCE_UTIL,
     PATH_ID_UTIL,
+    PATH_NOTIFY_CHANNEL_UTIL,
     PATH_USER_IDENTITY_UTIL,
     TRUST_POLICY_LAMBDA,
     TestFail,
@@ -51,12 +58,14 @@ from aws_utils import (
     step_try,
 )
 from config_gen import (
+    NOTIFY_STAGE,
     aws_client_make,
     client_id_list_get,
     cognito_gen_load,
     config_gen_load,
     config_load,
     names_build,
+    notify_is_enabled,
     service_config_build,
 )
 from ensure_architect import (
@@ -104,24 +113,33 @@ def check_https():
     check(set(answer) <= ENVELOPE_KEY_SET and type(answer.get("code")) is int and answer["code"] == 0,
           f"the response format {{ code, message, data }}: keys {sorted(answer)}, code {answer.get('code')}")
     data = answer["data"]
+    config = config_load()
+    deploy_gen = deploy_gen_load()
+    is_notify = notify_is_enabled(config)
     check(data["service"] == "react-doc-storage" and data["contractVersion"] == 1, "service react-doc-storage, contractVersion 1")
+    check(("notify" in data["apiSetList"]) == is_notify, f"apiSetList {'lists' if is_notify else 'does not list'} notify, as the config says: {data['apiSetList']}")
+    check(data.get("clientInstanceHeader") == "X-Client-Instance-Id", "it says it takes the header of the client instance")
     check(header_dict.get("access-control-allow-origin") == "*", "the cors header allows any origin")
     check("set-cookie" not in header_dict and "access-control-allow-credentials" not in header_dict, "no cookie, no credentials")
     check(data["auth"]["userPoolId"] == cognito_gen["cognito"]["user_pool_id"] and data["auth"]["clientIdList"] == client_id_list_get(cognito_gen),
           f"it names the user pool and every app client of _0_auth_cognito: {data['auth']['clientIdList']}")
-    check(data["limit"] == service_config_build(config_load(), cognito_gen)["limit"], f"its limits are the config of the deployment: {data['limit']}")
+    limit = dict(service_config_build(config, cognito_gen)["limit"])
+    if is_notify:
+        limit["notifyTopicMax"] = int(config["doc_storage"]["notify"]["topic_max"])
+    check(data["limit"] == limit, f"its limits are the config of the deployment: {data['limit']}")
 
     step("https: the cors preflight")
     status, header_dict, _body = http_request(
         f"{endpoint}/item/create",
-        {"Origin": ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type"},
+        {"Origin": ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type,x-client-instance-id"},
         method="OPTIONS",
     )
     check(status in (200, 204) and header_dict.get("access-control-allow-origin") == "*", f"answered without a token: http {status}")
     method_list = sorted(one.strip() for one in header_dict.get("access-control-allow-methods", "").split(","))
     header_list = sorted(one.strip().lower() for one in header_dict.get("access-control-allow-headers", "").split(","))
     check(method_list == ["GET", "OPTIONS", "POST"], f"it allows GET, POST, OPTIONS: {method_list}")
-    check(header_list == ["authorization", "content-type"], f"and the headers authorization, content-type: {header_list}")
+    check(header_list == ["authorization", "content-type", "x-client-instance-id"],
+          f"and the headers authorization, content-type, x-client-instance-id: {header_list}")
 
     step("https: a request without a token, or with a bad one")
     for method, path in (("GET", "/account"), ("GET", "/space/list"), ("POST", "/item/create"), ("GET", "/nothing/here")):
@@ -138,6 +156,21 @@ def check_https():
     check(status == 404 and json.loads(body) == {"message": "Not Found"}, f"a method the api has no route for (PUT): http {status} {body.strip()}")
     status, _header_dict, body = http_request(f"{endpoint}/", {"Origin": ORIGIN})
     check(status == 401, f"the bare url is a route like the others (it asks a token): http {status} {body.strip()}")
+
+    if is_notify:
+        step(f"https: the notification channel {deploy_gen.get('notify_url')}")
+        check(bool(deploy_gen.get("notify_url")), "config_gen.yaml names its endpoint")
+        try:
+            from websockets.sync.client import connect
+        except ImportError:
+            print("  (the python package websockets is not installed: the handshake is not tried)")
+            return
+        for query, text in (("", "without a ticket"), ("?ticket=" + "0" * 32, "with a ticket nobody made")):
+            try:
+                connect(f"{deploy_gen['notify_url']}{query}", open_timeout=15).close()
+                check(False, f"a handshake {text} is refused")
+            except Exception as error:
+                check("401" in str(error), f"a handshake {text} is refused: {error}")
 
 
 # ------------------------------------------------------------- part: resource
@@ -162,7 +195,7 @@ def check_resource():
     step(f"resource: the lambda {names['lambda_function']}")
     step_try(
         "read the lambda", check_lambda, aws_client_make(config, "lambda"), names, config,
-        service_config_build(config, cognito_gen), region, account_id, deploy_gen,
+        service_config_build(config, cognito_gen, deploy_gen.get("notify_url") or ""), region, account_id, deploy_gen,
     )
     step(f"resource: the http api {names['http_api']}")
     step_try(
@@ -170,6 +203,48 @@ def check_resource():
         f"https://cognito-idp.{region}.amazonaws.com/{cognito_gen['cognito']['user_pool_id']}",
         client_id_list_get(cognito_gen), deploy_gen,
     )
+    step(f"resource: the notification channel ({'on' if notify_is_enabled(config) else 'off'} in the config)")
+    step_try(
+        "read the notification channel", check_notify, config, names, region, account_id, deploy_gen,
+    )
+
+
+def check_notify(config, names, region, account_id, deploy_gen):
+    """with the channel on: its table (time to live on ttl), its websocket
+    api (the routes, two-way where a frame is answered, the stage), the
+    permission to invoke the lambda. off: none of it is there."""
+    from ensure_architect import PERMISSION_ID_NOTIFY, WEBSOCKET_ROUTE_LIST
+
+    dynamodb = aws_client_make(config, "dynamodb")
+    apigw = aws_client_make(config, "apigatewayv2")
+    lambda_client = aws_client_make(config, "lambda")
+    api = http_api_find(apigw, names["websocket_api"])
+    policy = json.loads(lambda_client.get_policy(FunctionName=names["lambda_function"])["Policy"])
+    statement_list = [one for one in policy["Statement"] if one.get("Sid") == PERMISSION_ID_NOTIFY]
+    try:
+        table = dynamodb.describe_table(TableName=names["table_notify"])["Table"]
+    except dynamodb.exceptions.ResourceNotFoundException:
+        table = None
+    if not notify_is_enabled(config):
+        check(api is None and table is None and not statement_list, "no websocket api, no notify table, no permission")
+        return
+    check(table is not None and table["TableStatus"] == "ACTIVE" and table.get("BillingModeSummary", {}).get("BillingMode") == "PAY_PER_REQUEST",
+          f"the table {names['table_notify']} is active, billed per request")
+    ttl = dynamodb.describe_time_to_live(TableName=names["table_notify"])["TimeToLiveDescription"]
+    check(ttl.get("TimeToLiveStatus") == "ENABLED" and ttl.get("AttributeName") == "ttl", "its rows end by themselves (time to live on ttl)")
+    check(api is not None and api.get("ProtocolType") == "WEBSOCKET" and api["ApiId"] == deploy_gen.get("websocket_api_id")
+          and api.get("RouteSelectionExpression") == "$request.body.action",
+          f"the websocket api {names['websocket_api']} is the one config_gen.yaml names, routed by action")
+    route_dict = {route["RouteKey"]: route for route in apigw.get_routes(ApiId=api["ApiId"])["Items"]}
+    check(sorted(route_dict) == sorted(key for key, _is_answered in WEBSOCKET_ROUTE_LIST), f"its routes: {sorted(route_dict)}")
+    for route_key, is_answered in WEBSOCKET_ROUTE_LIST:
+        response_list = apigw.get_route_responses(ApiId=api["ApiId"], RouteId=route_dict[route_key]["RouteId"])["Items"]
+        check(bool(response_list) == is_answered, f"  {route_key}: {'its answer goes back to the page' if is_answered else 'one way'}")
+    stage_list = apigw.get_stages(ApiId=api["ApiId"])["Items"]
+    check(any(stage["StageName"] == NOTIFY_STAGE and stage.get("DeploymentId") for stage in stage_list), f"the stage {NOTIFY_STAGE} is deployed")
+    source_arn = f"arn:aws:execute-api:{region}:{account_id}:{api['ApiId']}/*"
+    check(len(statement_list) == 1 and statement_list[0].get("Condition", {}).get("ArnLike", {}).get("AWS:SourceArn") == source_arn,
+          "the websocket api may invoke the lambda")
 
 
 def check_table(dynamodb, names):
@@ -211,7 +286,9 @@ def check_role(iam, names, region, account_id):
     check(iam.list_role_policies(RoleName=role_name)["PolicyNames"] == [f"{role_name}-policy"], f"it has one inline policy, {role_name}-policy")
     check(iam.list_attached_role_policies(RoleName=role_name)["AttachedPolicies"] == [], "and no managed policy")
     policy = iam.get_role_policy(RoleName=role_name, PolicyName=f"{role_name}-policy")["PolicyDocument"]
-    check(policy == role_policy_build(names, region, account_id), "the policy is the one ensure_architect.py writes")
+    deploy_gen = deploy_gen_load()
+    check(policy == role_policy_build(names, region, account_id, deploy_gen.get("websocket_api_id")),
+          "the policy is the one ensure_architect.py writes")
 
 
 def check_lambda(lambda_client, names, config, service_config, region, account_id, deploy_gen):
@@ -222,8 +299,11 @@ def check_lambda(lambda_client, names, config, service_config, region, account_i
           and function["Timeout"] == lambda_config["timeout_sec"] and function["Handler"] == "lambda_function.lambda_handler",
           f"runtime {function['Runtime']}, {function['MemorySize']} MB, {function['Timeout']} sec: the config")
     check(function["Role"] == f"arn:aws:iam::{account_id}:role/{names['lambda_role']}", "it runs as the role of the service")
-    check(function.get("Environment", {}).get("Variables") == lambda_env_build(names, service_config), "its environment is the config of the deployment")
-    zip_bytes = lambda_zip_build(DIR_BACKEND, [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL])
+    check(function.get("Environment", {}).get("Variables") == lambda_env_build(names, service_config, deploy_gen.get("notify_endpoint")),
+          "its environment is the config of the deployment")
+    zip_bytes = lambda_zip_build(
+        DIR_BACKEND, [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL, PATH_CLIENT_INSTANCE_UTIL, PATH_NOTIFY_CHANNEL_UTIL]
+    )
     check(function["CodeSha256"] == b64encode(hashlib.sha256(zip_bytes).digest()).decode(), "its code is the backend folder as it is now")
     check(function["FunctionArn"] == deploy_gen["lambda_arn"], "config_gen.yaml names it")
     policy = json.loads(lambda_client.get_policy(FunctionName=names["lambda_function"])["Policy"])

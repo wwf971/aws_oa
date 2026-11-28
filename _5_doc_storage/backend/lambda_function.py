@@ -6,9 +6,15 @@
 #
 #   lambda_handler(event)
 #     -> method, path, query, json body, the claims of the token (the jwt
-#        authorizer of api gateway has checked it; GET /status has none)
+#        authorizer of api gateway has checked it; GET /status has none), the
+#        headers (the client instance the request names)
 #     -> service.request(...)     -> (http status, { code, message, data })
 #     -> the response: json, gzip when the caller takes it and the answer is long
+#
+# the same function is behind the websocket api of the notification channel,
+# when the deployment has one (../doc_storage_impl.md#notifications): an
+# event of it ($connect, $disconnect, a frame) goes to the channel
+# (aws_utils notify_channel_util.NotifyChannel.handle), not to a route.
 #
 # ONE RESPONSE FORMAT. the body of every response made here is one json
 # object { code, message, data } (message and data may be left out, no other
@@ -26,8 +32,11 @@
 #   BUCKET_DATA      the bucket of the service
 #   TABLE_USER       the user table of _0_auth_cognito (token subject -> user id;
 #                    the profile row is read for every request: disabled, MFA)
-#   SERVICE_CONFIG   json: the limits, the user pool, the group asked for
-#                    (config_gen.service_config_build)
+#   SERVICE_CONFIG   json: the limits, the user pool, the group asked for, the
+#                    notification channel (config_gen.service_config_build)
+#   TABLE_NOTIFY     the table of the notification channel     only when the
+#   NOTIFY_ENDPOINT  https endpoint of the stage of its         deployment has
+#                    websocket api, to post to a channel        the channel
 
 import base64
 import gzip
@@ -43,6 +52,10 @@ ANSWER_SIZE_MAX = 5800000
 # the time kept for answering when long work (a purge) has to stop
 TIME_RESERVE_MS = 6000
 
+# the events of the websocket api (requestContext.eventType); an http api
+# event has none
+WEBSOCKET_EVENT_TYPE_LIST = ("CONNECT", "MESSAGE", "DISCONNECT")
+
 # the code and the http status of a failure of the service itself
 # (storage_service.CODE_FAILURE; said here too, since this file must answer
 # even when that module can not be loaded)
@@ -50,6 +63,7 @@ CODE_FAILURE = -1
 HTTP_STATUS_FAILURE = 500
 
 _service = None
+_notify = None
 
 
 def service_get():
@@ -71,29 +85,66 @@ def service_get():
     from user_identity_util import claims_group_list, user_resolve
 
     table_user = os.environ["TABLE_USER"]
+    service_config = json.loads(os.environ["SERVICE_CONFIG"])
     # the user table is read with a low level client, as user_identity_util
     # expects; the rows of the service with the client of a resource, which
     # takes and answers plain python values
     dynamodb_client = boto3.client("dynamodb")
+    dynamodb_resource_client = boto3.resource("dynamodb").meta.client
     # signature version 4: a signed PUT url then fixes the size and the type of the body
     s3_client = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
     _service = StorageService(
-        Db(boto3.resource("dynamodb").meta.client, os.environ["TABLE_DATA"]),
+        Db(dynamodb_resource_client, os.environ["TABLE_DATA"]),
         Bucket(s3_client, os.environ["BUCKET_DATA"]),
-        json.loads(os.environ["SERVICE_CONFIG"]),
+        service_config,
         group_list_get=claims_group_list,
         user_get=lambda claims: user_resolve(dynamodb_client, table_user, claims),
         id_make=id_ms48_generate,
         id_random_make=id_generate,
+        notify=notify_get(service_config, dynamodb_resource_client),
     )
     return _service
+
+
+def notify_get(service_config, dynamodb_resource_client):
+    """the notification channel of a deployment that has one (the config says
+    so and its table and endpoint are given), else None."""
+    global _notify
+    if _notify is not None:
+        return _notify
+    notify_config = service_config.get("notify") or {}
+    if not notify_config.get("isEnabled") or not os.environ.get("TABLE_NOTIFY") or not os.environ.get("NOTIFY_ENDPOINT"):
+        return None
+
+    import boto3
+    from botocore.config import Config
+
+    from notify_channel_util import ConnectionPoster, NotifyChannel, NotifyTableDynamo
+    from storage_service import notify_topic_resolve
+
+    # a write waits for its posts: short timeouts, no second attempt (a
+    # notification lost is caught by the next read of the page)
+    poster_client = boto3.client(
+        "apigatewaymanagementapi",
+        endpoint_url=os.environ["NOTIFY_ENDPOINT"],
+        config=Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 1}),
+    )
+    _notify = NotifyChannel(
+        NotifyTableDynamo(dynamodb_resource_client, os.environ["TABLE_NOTIFY"]),
+        ConnectionPoster(poster_client),
+        notify_config,
+        notify_topic_resolve,
+    )
+    return _notify
 
 
 def lambda_handler(event, context):
     header_dict = {}
     try:
+        if (event.get("requestContext") or {}).get("eventType") in WEBSOCKET_EVENT_TYPE_LIST:
+            return websocket_answer(event)
         header_dict = {key.lower(): value for key, value in (event.get("headers") or {}).items()}
-        return response_build(*request_answer(event, context), header_dict)
+        return response_build(*request_answer(event, context, header_dict), header_dict)
     except Exception as error:  # a failure of the service itself, not of the request
         traceback.print_exc()
         return response_build(
@@ -103,7 +154,19 @@ def lambda_handler(event, context):
         )
 
 
-def request_answer(event, context):
+def websocket_answer(event):
+    """an event of the websocket api of the notification channel. a
+    deployment without the channel has no such api; an event reaching it all
+    the same is refused."""
+    service = service_get()
+    if service.notify is None:
+        if (event.get("requestContext") or {}).get("eventType") == "CONNECT":
+            return {"statusCode": 403}
+        return {"statusCode": 200, "body": json.dumps({"code": -3, "message": "this deployment has no notification channel"})}
+    return service.notify.handle(event)
+
+
+def request_answer(event, context, header_dict=None):
     """one event of api gateway -> (http status, { code, message, data })."""
     request_context = event.get("requestContext") or {}
     method = (request_context.get("http") or {}).get("method", "")
@@ -117,7 +180,9 @@ def request_answer(event, context):
         body = body_parse(event) if method == "POST" else {}
     except ValueError:
         return 400, {"code": -1, "message": "the body must be json"}
-    return service_get().request(method, path, event.get("queryStringParameters") or {}, body, claims, is_time_left)
+    return service_get().request(
+        method, path, event.get("queryStringParameters") or {}, body, claims, is_time_left, header_dict or {}
+    )
 
 
 def body_parse(event):

@@ -45,6 +45,7 @@ from aws_utils.lambda_util import (
     lambda_delete,
     lambda_function_ensure,
     lambda_invoke_permission_ensure,
+    lambda_invoke_permission_remove,
     lambda_log_group_delete,
     lambda_role_delete,
     lambda_role_ensure,
@@ -70,6 +71,27 @@ from aws_utils.cloudfront_util import (
     oac_delete,
     oac_ensure,
     oac_find,
+)
+from aws_utils.websocket_api_util import (
+    websocket_api_ensure,
+    websocket_endpoint_build,
+    websocket_lambda_integration_ensure,
+    websocket_route_ensure,
+    websocket_stage_ensure,
+)
+from aws_utils.client_instance_util import (
+    CLIENT_INSTANCE_CORS_HEADER,
+    CLIENT_INSTANCE_HEADER,
+    PATH_CLIENT_INSTANCE_UTIL,
+    actor_build,
+    client_instance_id_is,
+    client_instance_id_read,
+)
+from aws_utils.notify_channel_util import (
+    PATH_NOTIFY_CHANNEL_UTIL,
+    NotifyChannel,
+    NotifyTableMemory,
+    PosterMemory,
 )
 from aws_utils.time_text_util import (
     PATH_TIME_TEXT_UTIL,

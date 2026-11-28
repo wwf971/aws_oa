@@ -37,6 +37,13 @@
 # how bytes travel does not depend on where they are kept: small ones go
 # inline both ways, larger ones by an upload and a signed url.
 #
+# notifications (doc_storage_impl.md#notifications), when the deployment has
+# the channel: every write records what it changed in the context of the
+# request (Context.change_add); once the route is done, whatever it answered,
+# request() tells the channels of each space changed, one notification per
+# partition, with the actor of the request: its user id and the client
+# instance it named (header X-Client-Instance-Id).
+#
 # every answer is one json object { code, message, data }: code an integer (0
 # done, negative a failure), message a text, data what the route answers;
 # message and data may be left out, and no other key stands beside them.
@@ -53,7 +60,9 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import item_logic
+from client_instance_util import CLIENT_INSTANCE_HEADER, actor_build, client_instance_id_read
 from item_logic import ItemError
+from notify_channel_util import NotifyRefusal
 from storage_db import TRANSACT_ACTION_MAX, DbConflict
 from time_text import time_text_get, time_zone_parse
 from user_identity_util import mfa_refusal_get
@@ -61,6 +70,11 @@ from user_identity_util import mfa_refusal_get
 SERVICE_NAME = "react-doc-storage"
 CONTRACT_VERSION = 1
 API_SET_LIST = ["item", "partition", "cache", "auth"]
+API_SET_NOTIFY = "notify"
+# the topic of a space, as a page names it: space/{key} of its account
+TOPIC_SPACE_PREFIX = "space/"
+# the items a notification names, at most
+NOTIFY_ITEM_ID_MAX = 100
 
 HTTP_STATUS_BY_CODE = {0: 200, -1: 400, -2: 409, -3: 404, -7: 401, -8: 403, -10: 413}
 # a failure of the service itself (not of the request) is answered in the
@@ -145,6 +159,7 @@ ROUTE_DICT = {
     ("POST", "/record/remove"): ("record_remove", SCOPE_ACCOUNT),
     ("POST", "/record/order/set"): ("record_order_set", SCOPE_ACCOUNT),
     ("POST", "/data/upload/begin"): ("data_upload_begin", SCOPE_ACCOUNT),
+    ("POST", "/notify/ticket"): ("notify_ticket", SCOPE_ACCOUNT),
 }
 
 
@@ -372,12 +387,31 @@ def json_text(value):
 # -------------------------------------------------------------------- context
 
 
-class Context:
-    """who asks, and when: the account of the token, the time of the request
-    in the zone it names."""
+def notify_topic_resolve(user_id, topic):
+    """a topic of this service -> the key its channels are filed under (the
+    topic_resolve of notify_channel_util.NotifyChannel). space/{key}: a space
+    of the account of the channel, whether it exists yet or not, so its first
+    write is heard, and a space made again under the key is heard again."""
+    if not topic.startswith(TOPIC_SPACE_PREFIX) or not SPACE_KEY_REGEX.match(topic[len(TOPIC_SPACE_PREFIX):]):
+        raise NotifyRefusal(-1, f"not a topic of this service (space/{{key}}): {json.dumps(topic[:80])}")
+    return notify_key_of_space(user_id, topic[len(TOPIC_SPACE_PREFIX):])
 
-    def __init__(self, user_id, user_name, group_list, time_ms, zone_min, is_time_left, id_make, id_random_make):
+
+def notify_key_of_space(user_id, key):
+    return f"space#{user_id}#{key}"
+
+
+class Context:
+    """who asks, and when: the account of the token, the client instance the
+    request names, the time of the request in the zone it names. it collects
+    what the request changed, for the notifications told after it."""
+
+    def __init__(self, user_id, user_name, group_list, time_ms, zone_min, is_time_left, id_make, id_random_make,
+                 client_instance_id=""):
         self.user_id = user_id
+        self.client_instance_id = client_instance_id
+        # what the request changed: [{ event, spaceKey, partitionId?, detail }], in order
+        self.change_list = []
         self.user_name = user_name
         self.group_list = group_list
         self.time_ms = time_ms
@@ -391,6 +425,22 @@ class Context:
     def env(self):
         """what an item rule needs of a write (item_logic)."""
         return {"time": self.time_text, "userId": self.user_id, "idMake": self.id_make}
+
+    def change_add(self, event, space_row, detail, partition_id=""):
+        """one change the request made, for the notification told after it."""
+        self.change_list.append({"event": event, "spaceKey": space_row["key"], "partitionId": partition_id, "detail": detail})
+
+    def partition_change_add(self, space_row, partition_row, item_id_list=None, event="partitionChanged"):
+        """a write grew the revision of a partition (partition_row: as it is
+        after the write)."""
+        self.change_add(event, space_row, {
+            "partitionId": partition_row["partitionId"],
+            "ownerRef": partition_row["ownerRef"],
+            "partition": partition_row["partition"],
+            "revision": partition_row["revision"],
+            "isDeleted": bool(partition_row.get("isDeleted")),
+            "itemIdList": list(item_id_list or []),
+        }, partition_row["partitionId"])
 
 
 class DataInput:
@@ -425,10 +475,15 @@ class StorageService:
     id_random_make(): a new random id (uploads, blobs).
     time_ms_get(): the clock."""
 
-    def __init__(self, db, bucket, config, group_list_get, user_get, id_make, id_random_make, time_ms_get=None):
+    def __init__(self, db, bucket, config, group_list_get, user_get, id_make, id_random_make, time_ms_get=None,
+                 notify=None):
+        """notify: the notification channel (notify_channel_util.NotifyChannel)
+        of a deployment that has one, else None: the service then offers no
+        api set notify."""
         self.db = db
         self.bucket = bucket
         self.config = config
+        self.notify = notify
         self.limit = config["limit"]
         self.group_list_get = group_list_get
         self.user_get = user_get
@@ -438,12 +493,19 @@ class StorageService:
 
     # ------------------------------------------------------------ the request
 
-    def request(self, method, path, query, body, claims, is_time_left=None):
+    def request(self, method, path, query, body, claims, is_time_left=None, header_dict=None):
         """one request -> (http status, { code, message?, data? }). nothing
         else ever leaves the service: a refusal and a failure nobody foresaw
-        are answered in the same shape."""
+        are answered in the same shape. header_dict: the headers of the
+        request (the client instance it names). what the request changed is
+        told to the notification channels after it, whatever it answers: a
+        request failing after some of its writes (a large group/move) has
+        changed what it has."""
+        holder = {}
         try:
-            data = self.request_route(method, path, query, body, claims, is_time_left or (lambda: True))
+            data = self.request_route(
+                method, path, query, body, claims, is_time_left or (lambda: True), header_dict or {}, holder
+            )
             return 200, {"code": 0, "data": data}
         except (ItemError, ApiError) as error:
             answer = {"code": error.code, "message": str(error.message)}
@@ -453,8 +515,11 @@ class StorageService:
         except Exception as error:  # a failure of the service itself, not of the request
             traceback.print_exc()
             return HTTP_STATUS_FAILURE, {"code": CODE_FAILURE, "message": f"the service failed: {type(error).__name__}"}
+        finally:
+            if holder.get("ctx") is not None:
+                self.notify_publish(holder["ctx"])
 
-    def request_route(self, method, path, query, body, claims, is_time_left):
+    def request_route(self, method, path, query, body, claims, is_time_left, header_dict=None, holder=None):
         route = ROUTE_DICT.get((method, path))
         if route is None:
             raise ApiError(-3, f"no such route: {method} {path}")
@@ -464,16 +529,24 @@ class StorageService:
             raise ApiError(-1, "the body must be a json mapping")
         if scope == SCOPE_PUBLIC:
             return getattr(self, handler_name)(args)
-        ctx = self.context_build(claims, args, is_time_left)
+        ctx = self.context_build(claims, args, is_time_left, header_dict or {})
+        if holder is not None:
+            holder["ctx"] = ctx
         return getattr(self, handler_name)(ctx, args)
 
-    def context_build(self, claims, args, is_time_left):
+    def context_build(self, claims, args, is_time_left, header_dict=None):
         """the account of a request. api gateway has checked the token; here:
         the group the service asks for, then the user of the token: refused
         when disabled, and, when it must use MFA, unless its session passed it
-        (the rule of the auth contract every service shares)."""
+        (the rule of the auth contract every service shares). the client
+        instance the request names is read here too: one out of its grammar
+        is refused like any value."""
         if not isinstance(claims, dict) or not claims.get("sub"):
             raise ApiError(-7, "no token")
+        try:
+            client_instance_id = client_instance_id_read(header_dict)
+        except ValueError as error:
+            raise ApiError(-1, str(error))
         group_list = self.group_list_get(claims)
         group_access = self.config.get("groupAccess") or ""
         if group_access and group_access not in group_list:
@@ -499,17 +572,30 @@ class StorageService:
             is_time_left,
             self.id_make,
             self.id_random_make,
+            client_instance_id,
         )
 
     # ------------------------------------------------ the service, the account
 
+    def limit_public(self):
+        """the limits as /status and /account answer them: the config of the
+        deployment, and the one of its notification channel when it has one."""
+        limit = dict(self.limit)
+        if self.notify is not None:
+            limit["notifyTopicMax"] = int(self.notify.config["topicMax"])
+        return limit
+
     def status_get(self, args):
+        api_set_list = list(API_SET_LIST)
+        if self.notify is not None:
+            api_set_list.append(API_SET_NOTIFY)
         return {
             "service": SERVICE_NAME,
             "contractVersion": CONTRACT_VERSION,
-            "apiSetList": API_SET_LIST,
+            "apiSetList": api_set_list,
             "auth": self.config["auth"],
-            "limit": self.limit,
+            "clientInstanceHeader": CLIENT_INSTANCE_HEADER,
+            "limit": self.limit_public(),
         }
 
     def account_get(self, ctx, args):
@@ -518,7 +604,7 @@ class StorageService:
             "userId": ctx.user_id,
             "name": ctx.user_name,
             "groupList": ctx.group_list,
-            "limit": self.limit,
+            "limit": self.limit_public(),
             "usage": {"spaceCount": row.get("spaceCount", 0), "size": row.get("size", 0)},
         }
 
@@ -632,6 +718,7 @@ class StorageService:
                     {"op": "update", "pk": pk_user(ctx.user_id), "sk": SK_ACCOUNT, "add": {"spaceCount": -1}},
                     {"op": "delete", "pk": pk_space(row["spaceId"]), "sk": SK_SPACE_OWNER},
                 ])
+                ctx.change_add("spaceRemoved", row, {"key": row["key"]})
                 return {}
             except DbConflict:
                 # a partition was made meanwhile, or the space is gone
@@ -734,6 +821,7 @@ class StorageService:
                         "add": {"partitionCount": 1}, "cond": [("exists",)],
                     },
                 ])
+                ctx.partition_change_add(space_row, row, event="partitionCreated")
                 return {"partition": partition_public(row), "isCreated": True}
             except DbConflict as conflict:
                 if conflict.index_list == [2]:
@@ -769,7 +857,9 @@ class StorageService:
                         "cond": [("eq", "revision", row["revision"])],
                     }
                 ] + action_list)
-                return dict(row, **set_dict)
+                row_after = dict(row, **set_dict)
+                ctx.partition_change_add(space_row, row_after)
+                return row_after
             except DbConflict as conflict:
                 if 0 not in conflict.index_list and conflict.index_list:
                     raise ApiError(-1, "the object has a partition of that name already")
@@ -865,8 +955,11 @@ class StorageService:
             )
         try:
             self.db.transact(action_list)
+            ctx.change_add("partitionRemoved", space_row, {
+                "partitionId": partition_id, "ownerRef": row["ownerRef"], "partition": row["partition"],
+            }, partition_id)
         except DbConflict:
-            # another request finished the same purge
+            # another request finished the same purge (and told it)
             pass
         return True
 
@@ -898,6 +991,9 @@ class StorageService:
                     continue
                 session["isDone"] = True
                 unit.commit_after()
+                ctx.partition_change_add(
+                    space_row, dict(partition_row, revision=unit.revision_next), unit.item_id_changed_list()
+                )
                 answer["revision"] = unit.revision_next
                 return answer
             raise self.error_busy()
@@ -1457,6 +1553,72 @@ class StorageService:
             "timeExpire": time_text_get(ctx.time_ms + expire_sec * 1000, ctx.zone_min),
         }
 
+    # ------------------------------------------------------------ notifications
+
+    def notify_ticket(self, ctx, args):
+        """a ticket opening one notification channel of this account and the
+        client instance of the request (notify-contract.md#opening-a-channel).
+        space alone stands for the topic space/{space}."""
+        if self.notify is None:
+            raise ApiError(-3, "this deployment of the storage service has no notification channel")
+        topic_list = args.get("topicList")
+        if topic_list is not None and not isinstance(topic_list, list):
+            raise ApiError(-1, "topicList must be a list of topics")
+        topic_list = list(topic_list or [])
+        if args.get("space") is not None:
+            topic_space = f"{TOPIC_SPACE_PREFIX}{self.space_key_get(args)}"
+            if topic_space not in topic_list:
+                topic_list.append(topic_space)
+        try:
+            ticket = self.notify.ticket_make(ctx.user_id, ctx.client_instance_id, topic_list)
+        except NotifyRefusal as refusal:
+            raise ApiError(refusal.code, refusal.message, refusal.data)
+        return {
+            "ticket": ticket["ticket"],
+            "url": ticket["url"],
+            "timeExpire": time_text_get(ticket["timeExpireMs"], ctx.zone_min),
+            "topicList": ticket["topicList"],
+            "pingIntervalSec": ticket["pingIntervalSec"],
+        }
+
+    def notify_publish(self, ctx):
+        """what a request changed, told to the channels of each space: one
+        notification per partition (the last revision, the items of every
+        step together), in the order the changes were made. never fails the
+        request: a notification is a hint, and one lost is caught by the
+        next read of the page."""
+        if self.notify is None or not ctx.change_list:
+            return
+        try:
+            merged_list = []
+            merged_by_key = {}
+            for change in ctx.change_list:
+                key = (change["event"], change["spaceKey"], change["partitionId"])
+                held = merged_by_key.get(key) if change["event"] == "partitionChanged" else None
+                if held is None:
+                    held = dict(change, detail=dict(change["detail"]))
+                    merged_by_key[key] = held
+                    merged_list.append(held)
+                    continue
+                item_id_list = list(dict.fromkeys(held["detail"]["itemIdList"] + change["detail"]["itemIdList"]))
+                held["detail"] = dict(change["detail"], itemIdList=item_id_list)
+            actor = actor_build(ctx.user_id, ctx.client_instance_id)
+            for change in merged_list:
+                detail = change["detail"]
+                if "itemIdList" in detail:
+                    item_id_list = detail["itemIdList"]
+                    detail = dict(
+                        detail,
+                        itemIdList=item_id_list[:NOTIFY_ITEM_ID_MAX],
+                        isItemIdListComplete=len(item_id_list) <= NOTIFY_ITEM_ID_MAX,
+                    )
+                self.notify.publish(
+                    notify_key_of_space(ctx.user_id, change["spaceKey"]), change["event"], detail, actor, ctx.time_text
+                )
+        except Exception as error:  # the write is done; its notification is only a hint
+            traceback.print_exc()
+            print(f"notify: not told: {type(error).__name__}: {error}")
+
 
 # ------------------------------------------------------- one write, one attempt
 
@@ -1501,6 +1663,17 @@ class PartitionWrite:
             self.item_put_by_id or self.item_remove_id_list or self.record_put_by_key
             or self.record_delete_key_list or self.record_key_by_item_id
         )
+
+    def item_id_changed_list(self):
+        """the items this write touched: written, removed, or whose record
+        changed, for the notification of the write."""
+        id_list = list(self.item_put_by_id) + list(self.item_remove_id_list) + list(self.record_key_by_item_id)
+        id_list += [row.get("itemId") for row in self.record_put_by_key.values()]
+        for key in self.record_delete_key_list:
+            row = self.record_row_by_key.get(key)
+            if row:
+                id_list.append(row.get("itemId"))
+        return [one for one in dict.fromkeys(id_list) if one]
 
     # ------------------------------------------------------------------ items
 

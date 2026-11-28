@@ -127,18 +127,51 @@ def lambda_function_ensure(
     return function_conf["FunctionArn"]
 
 
-def lambda_invoke_permission_ensure(lambda_client, function_name, region, account_id, api_id):
-    try:
+def lambda_invoke_permission_ensure(lambda_client, function_name, region, account_id, api_id, statement_id="apigateway-invoke"):
+    """api gateway (the api api_id) may invoke the function. statement_id
+    names the permission: a function behind two apis (an http api and the
+    websocket api of its notification channel) has one of each. a permission
+    of that id for another api (one made again) is replaced."""
+    source_arn = f"arn:aws:execute-api:{region}:{account_id}:{api_id}/*"
+
+    def add():
         lambda_client.add_permission(
             FunctionName=function_name,
-            StatementId="apigateway-invoke",
+            StatementId=statement_id,
             Action="lambda:InvokeFunction",
             Principal="apigateway.amazonaws.com",
-            SourceArn=f"arn:aws:execute-api:{region}:{account_id}:{api_id}/*",
+            SourceArn=source_arn,
         )
-        print("lambda invoke permission added for api gateway")
+
+    try:
+        add()
+        print(f"lambda invoke permission added for api gateway ({statement_id})")
+        return
     except lambda_client.exceptions.ResourceConflictException:
-        print("lambda invoke permission already exists, ok")
+        pass
+    try:
+        policy = json.loads(lambda_client.get_policy(FunctionName=function_name)["Policy"])
+    except Exception as error:  # GetPolicy not allowed: the permission is taken as it is
+        print(f"lambda invoke permission already exists ({statement_id}), not compared: {type(error).__name__}")
+        return
+    for statement in policy.get("Statement", []):
+        if statement.get("Sid") != statement_id:
+            continue
+        if ((statement.get("Condition") or {}).get("ArnLike") or {}).get("AWS:SourceArn") == source_arn:
+            print(f"lambda invoke permission already exists ({statement_id}), ok")
+            return
+    lambda_client.remove_permission(FunctionName=function_name, StatementId=statement_id)
+    add()
+    print(f"lambda invoke permission replaced: another api had it ({statement_id})")
+
+
+def lambda_invoke_permission_remove(lambda_client, function_name, statement_id):
+    """the permission of that id, when the function has it."""
+    try:
+        lambda_client.remove_permission(FunctionName=function_name, StatementId=statement_id)
+        print(f"lambda invoke permission removed ({statement_id})")
+    except lambda_client.exceptions.ResourceNotFoundException:
+        print(f"lambda invoke permission does not exist ({statement_id})")
 
 
 def lambda_delete(lambda_client, function_name):

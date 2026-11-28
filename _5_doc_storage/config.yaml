@@ -56,6 +56,27 @@ doc_storage:
     # this many days
     upload_keep_day: 1
 
+  # the notification channel (doc_storage_impl.md#notifications): a page
+  # keeps a websocket to the service and hears of the changes made to the
+  # partitions of its spaces elsewhere, by another tab, device or program.
+  # false: the service is deployed without it (no websocket api, no table of
+  # channels; GET /status does not list notify, POST /notify/ticket is -3),
+  # and ensure_architect.py removes what an earlier run made of it
+  notify:
+    enabled: false
+    # how long a ticket can open a channel
+    ticket_expire_sec: 60
+    # the topics one channel hears (limit.notifyTopicMax of GET /status)
+    topic_max: 20
+    # how often a page pings an idle channel (api gateway closes a channel
+    # idle for 10 minutes, and any channel after 2 hours)
+    ping_interval_sec: 300
+    # request rate limit of the websocket api (connections and frames of
+    # pages), enforced by api gateway before the lambda runs
+    throttle:
+      rate_limit: 10
+      burst_limit: 20
+
   # request rate limit of the http api, enforced by api gateway before the
   # lambda runs: requests per second on average, and how many at once
   throttle:

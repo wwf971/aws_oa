@@ -2,6 +2,12 @@
 # order:
 #   data table -> data bucket (cors, lifecycle) -> lambda role -> lambda
 #   function -> http api (cors, jwt authorizer, routes, throttle)
+# and, when the config turns the notification channel on (doc_storage.notify.
+# enabled, doc_storage_impl.md#notifications):
+#   notify table (time to live) and websocket api before the role (the role
+#   names them), its routes, stage and invoke permission after the lambda.
+# with it off, what an earlier run made of the channel is removed, and the
+# lambda is given no channel: the service is deployed without notifications.
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # what was made is saved to config_gen.yaml (the api endpoint, the names).
@@ -43,7 +49,10 @@ DIR_SELF = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIR_SELF.parent))
 
 from aws_utils import (
+    CLIENT_INSTANCE_CORS_HEADER,
+    PATH_CLIENT_INSTANCE_UTIL,
     PATH_ID_UTIL,
+    PATH_NOTIFY_CHANNEL_UTIL,
     PATH_USER_IDENTITY_UTIL,
     api_route_ensure,
     api_stage_ensure,
@@ -54,11 +63,13 @@ from aws_utils import (
     denied_report,
     http_api_delete,
     http_api_ensure,
+    http_api_find,
     jwt_authorizer_ensure,
     lambda_delete,
     lambda_function_ensure,
     lambda_integration_ensure,
     lambda_invoke_permission_ensure,
+    lambda_invoke_permission_remove,
     lambda_log_group_delete,
     lambda_role_delete,
     lambda_role_ensure,
@@ -66,8 +77,15 @@ from aws_utils import (
     step_try,
     table_delete,
     table_ensure,
+    table_ttl_ensure,
+    websocket_api_ensure,
+    websocket_endpoint_build,
+    websocket_lambda_integration_ensure,
+    websocket_route_ensure,
+    websocket_stage_ensure,
 )
 from config_gen import (
+    NOTIFY_STAGE,
     aws_client_make,
     client_id_list_get,
     cognito_gen_load,
@@ -75,6 +93,7 @@ from config_gen import (
     config_gen_save,
     config_load,
     names_build,
+    notify_is_enabled,
     service_config_build,
 )
 
@@ -87,13 +106,30 @@ ROUTE_KEY_STATUS = "GET /status"
 ROUTE_KEY_LIST = ["GET /{proxy+}", "POST /{proxy+}"]
 
 # the cors of the storage contract: any origin, GET / POST / OPTIONS, the
-# headers authorization and content-type, no credentials (no cookie)
+# headers authorization, content-type and the client instance of a request
+# (@react-doc/main/doc_page_impl_client_instance.md), no credentials (no cookie)
 CORS_CONFIG_API = {
     "AllowOrigins": ["*"],
     "AllowMethods": ["GET", "POST", "OPTIONS"],
-    "AllowHeaders": ["authorization", "content-type"],
+    "AllowHeaders": ["authorization", "content-type", CLIENT_INSTANCE_CORS_HEADER],
     "MaxAge": 3600,
 }
+
+# the routes of the websocket api of the notification channel, and whether
+# what the lambda answers goes back to the page (notify-contract.md#frames)
+WEBSOCKET_ROUTE_LIST = [
+    ("$connect", False),
+    ("$disconnect", False),
+    ("subscribe", True),
+    ("unsubscribe", True),
+    ("ping", True),
+    ("$default", True),
+]
+# the permission of the websocket api to invoke the lambda, beside the one of
+# the http api (apigateway-invoke)
+PERMISSION_ID_NOTIFY = "apigateway-notify-invoke"
+# the attribute the time to live of the notify table reads (unix seconds)
+NOTIFY_TTL_ATTRIBUTE = "ttl"
 
 # how long the creation of the lambda waits for a role iam has just made
 # (/doc/aws_oa_impl.md#iam-propagation: measured up to more than 6 minutes)
@@ -197,14 +233,15 @@ def data_bucket_ensure(s3, bucket_name, region, name_prefix, upload_keep_day):
 # ---------------------------------------------------------------- role/lambda
 
 
-def role_policy_build(names, region, account_id):
+def role_policy_build(names, region, account_id, notify_api_id=None):
     """policy of the lambda execution role: cloudwatch logs; the user table
     of _0_auth_cognito, to find the user of a token and to add a person it
     does not know yet; the rows of the data table; the objects of the data
-    bucket."""
+    bucket; with the notification channel (notify_api_id: its websocket api),
+    the rows of the notify table and posting to its channels."""
     arn_table_user = f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_user']}"
     arn_bucket = f"arn:aws:s3:::{names['bucket_data']}"
-    return {
+    policy = {
         "Version": "2012-10-17",
         "Statement": [
             {
@@ -247,22 +284,49 @@ def role_policy_build(names, region, account_id):
             },
         ],
     }
+    if notify_api_id:
+        policy["Statement"] += [
+            {
+                "Sid": "NotifyTable",
+                "Effect": "Allow",
+                "Action": [
+                    "dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem",
+                    "dynamodb:DeleteItem", "dynamodb:BatchWriteItem",
+                ],
+                "Resource": f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_notify']}",
+            },
+            {
+                "Sid": "NotifyPost",
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": f"arn:aws:execute-api:{region}:{account_id}:{notify_api_id}/*",
+            },
+        ]
+    return policy
 
 
-def api_role_ensure(iam, names, region, account_id):
-    return lambda_role_ensure(iam, names["lambda_role"], role_policy_build(names, region, account_id))
+def api_role_ensure(iam, names, region, account_id, notify_api_id=None):
+    return lambda_role_ensure(iam, names["lambda_role"], role_policy_build(names, region, account_id, notify_api_id))
 
 
-def lambda_env_build(names, service_config):
-    return {
+def lambda_env_build(names, service_config, notify_endpoint=None):
+    """notify_endpoint: the https endpoint of the stage of the websocket api,
+    when the deployment has the notification channel."""
+    env = {
         "TABLE_DATA": names["table_data"],
         "BUCKET_DATA": names["bucket_data"],
         "TABLE_USER": names["table_user"],
         "SERVICE_CONFIG": json.dumps(service_config, separators=(",", ":"), sort_keys=True),
     }
+    if notify_endpoint:
+        env["TABLE_NOTIFY"] = names["table_notify"]
+        env["NOTIFY_ENDPOINT"] = notify_endpoint
+    return env
 
 
-def api_lambda_ensure(lambda_client, names, config, role_arn, service_config, assume_wait_sec=ROLE_ASSUME_WAIT_SEC):
+def api_lambda_ensure(
+    lambda_client, names, config, role_arn, service_config, assume_wait_sec=ROLE_ASSUME_WAIT_SEC, notify_endpoint=None
+):
     """service_config: config_gen.service_config_build(); the test hands a
     variant of it (small limits). the creation is tried again while lambda
     can not assume the role yet."""
@@ -271,10 +335,67 @@ def api_lambda_ensure(lambda_client, names, config, role_arn, service_config, as
         names["lambda_function"],
         config["doc_storage"]["lambda"],
         role_arn,
-        lambda_env_build(names, service_config),
-        lambda_zip_build(DIR_BACKEND, [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL]),
+        lambda_env_build(names, service_config, notify_endpoint),
+        lambda_zip_build(
+            DIR_BACKEND, [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL, PATH_CLIENT_INSTANCE_UTIL, PATH_NOTIFY_CHANNEL_UTIL]
+        ),
         assume_wait_sec=assume_wait_sec,
     )
+
+
+# --------------------------------------------------------- notification channel
+
+
+def notify_table_ensure(dynamodb, table_name):
+    """the tickets, the channels and their topics
+    (notify_channel_util.py): PK pk + SK sk, rows ending by themselves (the
+    time to live of the attribute ttl)."""
+    table_ensure(
+        dynamodb,
+        table_name,
+        attribute_definitions=[
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        key_schema=[
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    )
+    step_try(
+        f"the time to live of {table_name} (rows of a channel that never said goodbye end by themselves; "
+        "without it they stay, read by nobody)",
+        table_ttl_ensure, dynamodb, table_name, NOTIFY_TTL_ATTRIBUTE,
+    )
+
+
+def notify_routes_ensure(apigw, api_id, lambda_arn, region, throttle):
+    """the integration, the routes and the stage of the websocket api; a
+    deployment when anything changed."""
+    integration_id, is_changed = websocket_lambda_integration_ensure(apigw, api_id, lambda_arn, region)
+    for route_key, is_answered in WEBSOCKET_ROUTE_LIST:
+        is_changed = websocket_route_ensure(apigw, api_id, route_key, integration_id, is_answered) or is_changed
+    websocket_stage_ensure(apigw, api_id, NOTIFY_STAGE, throttle, is_deploy_needed=is_changed)
+
+
+def notify_remove(dynamodb, apigw, lambda_client, names):
+    """what an earlier run made of the channel, now that the config turns it
+    off: the websocket api, the permission, the table (channels only: no data
+    of anyone is in it)."""
+    if http_api_find(apigw, names["websocket_api"]) is not None:
+        step_try(f"delete the websocket api {names['websocket_api']}", http_api_delete, apigw, names["websocket_api"])
+    step_try(
+        "remove the permission of the websocket api to invoke the lambda",
+        lambda_invoke_permission_remove, lambda_client, names["lambda_function"], PERMISSION_ID_NOTIFY,
+        action_also_list=["lambda:RemovePermission"],
+    )
+    try:
+        dynamodb.describe_table(TableName=names["table_notify"])
+        is_table = True
+    except dynamodb.exceptions.ResourceNotFoundException:
+        is_table = False
+    if is_table:
+        step_try(f"delete the table {names['table_notify']}", table_delete, dynamodb, names["table_notify"])
 
 
 # ------------------------------------------------------------------- http api
@@ -307,6 +428,7 @@ def architecture_delete(config, names):
     s3 = aws_client_make(config, "s3")
 
     step_try(f"delete the http api {names['http_api']}", http_api_delete, apigw, names["http_api"])
+    step_try(f"delete the websocket api {names['websocket_api']}", http_api_delete, apigw, names["websocket_api"])
     step_try(f"delete the lambda {names['lambda_function']}", lambda_delete, lambda_client, names["lambda_function"])
     step_try(
         f"delete the log group of the lambda {names['lambda_function']} (it stays, with the logs it holds)",
@@ -314,6 +436,7 @@ def architecture_delete(config, names):
     )
     step_try(f"delete the role {names['lambda_role']}", lambda_role_delete, iam, names["lambda_role"])
     step_try(f"delete the table {names['table_data']}", data_table_delete, dynamodb, names["table_data"])
+    step_try(f"delete the table {names['table_notify']}", table_delete, dynamodb, names["table_notify"])
     step_try(f"delete the bucket {names['bucket_data']} with its objects", bucket_delete, s3, names["bucket_data"])
 
 
@@ -338,7 +461,7 @@ def architecture_ensure(config, names):
     # the user table belongs to _0_auth_cognito (own name prefix), so its
     # actual name is read from that sub-project's generated config
     names["table_user"] = cognito_gen["user_table"]["table_name"]
-    service_config = service_config_build(config, cognito_gen)
+    is_notify = notify_is_enabled(config)
 
     dynamodb = aws_client_make(config, "dynamodb")
     iam = aws_client_make(config, "iam")
@@ -353,14 +476,31 @@ def architecture_ensure(config, names):
         f"the data bucket {names['bucket_data']} with its cors and lifecycle",
         data_bucket_ensure, s3, names["bucket_data"], region, config["name_prefix"], service["data"]["upload_keep_day"],
     )
+
+    # the notification channel: its table and its api before the role,
+    # which names them; its routes after the lambda, which they invoke
+    notify_api_id, notify_url, notify_endpoint = None, "", None
+    if is_notify:
+        step_try(f"the notify table {names['table_notify']}", notify_table_ensure, dynamodb, names["table_notify"])
+        is_ws_ok, ws_api = step_try(
+            f"the websocket api {names['websocket_api']}", websocket_api_ensure, apigw, names["websocket_api"]
+        )
+        if is_ws_ok:
+            notify_api_id = ws_api[0]
+            notify_url, notify_endpoint = websocket_endpoint_build(ws_api[1], NOTIFY_STAGE)
+    else:
+        print("notifications are off in the config (doc_storage.notify.enabled): deployed without the channel")
+    service_config = service_config_build(config, cognito_gen, notify_url)
+
     is_role_ok, role_arn = step_try(
-        f"the lambda role {names['lambda_role']}", api_role_ensure, iam, names, region, account_id
+        f"the lambda role {names['lambda_role']}", api_role_ensure, iam, names, region, account_id, notify_api_id
     )
     lambda_arn = None
     if is_role_ok:
         _is_ok, lambda_arn = step_try(
             f"the lambda {names['lambda_function']}",
             api_lambda_ensure, lambda_client, names, config, role_arn, service_config, ROLE_ASSUME_WAIT_SEC,
+            notify_endpoint,
         )
 
     is_api_ok, api = step_try(f"the http api {names['http_api']}", http_api_ensure, apigw, names["http_api"], CORS_CONFIG_API)
@@ -380,6 +520,20 @@ def architecture_ensure(config, names):
             lambda_invoke_permission_ensure, lambda_client, names["lambda_function"], region, account_id, api_id,
         )
 
+    if is_notify and notify_api_id and lambda_arn:
+        step_try(
+            "the integration, the routes and the stage of the websocket api",
+            notify_routes_ensure, apigw, notify_api_id, lambda_arn, region, service["notify"]["throttle"],
+        )
+        step_try(
+            "the permission of the websocket api to invoke the lambda",
+            lambda_invoke_permission_ensure, lambda_client, names["lambda_function"], region, account_id,
+            notify_api_id, PERMISSION_ID_NOTIFY,
+            action_also_list=["lambda:GetPolicy", "lambda:RemovePermission"],
+        )
+    elif not is_notify:
+        notify_remove(dynamodb, apigw, lambda_client, names)
+
     config_gen = config_gen_load()
     config_gen["doc_storage"] = {
         "api_endpoint": api_endpoint,
@@ -392,9 +546,16 @@ def architecture_ensure(config, names):
         "table_user": names["table_user"],
         "cognito_issuer": issuer,
         "cognito_client_id_list": client_id_list,
+        # the notification channel: absent values when the config turns it off
+        "notify_url": notify_url or None,
+        "notify_endpoint": notify_endpoint,
+        "websocket_api_id": notify_api_id,
+        "table_notify": names["table_notify"] if is_notify else None,
     }
     config_gen_save(config_gen)
     print(f"saved to config_gen.yaml: api endpoint {api_endpoint}")
+    if is_notify:
+        print(f"notification channel: {notify_url or 'not made (see the denied calls)'}")
     print(f"accepted app clients ({len(client_id_list)}): {', '.join(client_id_list)}")
 
 

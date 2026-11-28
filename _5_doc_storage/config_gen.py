@@ -21,6 +21,10 @@ PATH_COGNITO_CONFIG_GEN = DIR_SELF.parent / "_0_auth_cognito" / "config_gen.yaml
 DATA_INLINE_MAX_CEILING = 358400
 ITEM_META_SIZE_MAX_CEILING = 380000
 
+# the stage of the websocket api of the notification channel: a websocket
+# api has no $default stage, so its endpoint ends with this name
+NOTIFY_STAGE = "main"
+
 
 def config_load():
     return aws_utils.config_load(DIR_SELF)
@@ -73,13 +77,22 @@ def names_build(config):
         "lambda_role": f"{prefix}--api-role",
         "lambda_function": f"{prefix}--api",
         "http_api": f"{prefix}--api",
+        # the notification channel, when the config turns it on
+        "table_notify": f"{prefix}--notify",
+        "websocket_api": f"{prefix}--notify",
     }
 
 
-def service_config_build(config, cognito_gen):
+def notify_is_enabled(config):
+    return bool(((config["doc_storage"].get("notify") or {}).get("enabled")))
+
+
+def service_config_build(config, cognito_gen, notify_url=""):
     """what the lambda needs to know of the deployment, as one json value
     (env SERVICE_CONFIG): the limits GET /status answers, the user pool it
-    trusts, the group it asks for. keys are in the camelCase of the contract."""
+    trusts, the group it asks for, the notification channel (notify_url: the
+    wss endpoint a page opens a channel at, '' while it is not made yet).
+    keys are in the camelCase of the contract."""
     service = config["doc_storage"]
     limit = service["limit"]
     data = service["data"]
@@ -118,4 +131,21 @@ def service_config_build(config, cognito_gen):
         "answerInlineMax": int(data["answer_inline_max"]),
         "urlGetExpireSec": int(data["url_get_expire_sec"]),
         "urlPutExpireSec": int(data["url_put_expire_sec"]),
+        "notify": notify_config_build(config, notify_url),
+    }
+
+
+def notify_config_build(config, notify_url=""):
+    """the config of the notification channel (aws_utils
+    notify_channel_util.CONFIG_DEFAULT), isEnabled false when the config
+    turns it off or its endpoint is not made yet."""
+    notify = config["doc_storage"].get("notify") or {}
+    if not notify_is_enabled(config):
+        return {"isEnabled": False}
+    return {
+        "isEnabled": bool(notify_url),
+        "url": notify_url,
+        "ticketExpireSec": int(notify.get("ticket_expire_sec", 60)),
+        "topicMax": int(notify.get("topic_max", 20)),
+        "pingIntervalSec": int(notify.get("ping_interval_sec", 300)),
     }

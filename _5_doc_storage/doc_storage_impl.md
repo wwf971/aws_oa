@@ -1,4 +1,4 @@
-<!-- The implementation design of the storage service: what it is made of on AWS, how a request is authorized and kept inside its space, the table and its keys, the bucket, how a write is one transaction with one revision, how large data travels and where the bytes are kept, the limits, the one response format and what AWS answers itself, the readings taken where the contract left a choice, the scripts, the costs, the IAM policy of the deploying user. The requirement is doc_storage_req.md, which points to the contract. -->
+<!-- The implementation design of the storage service: what it is made of on AWS, how a request is authorized and kept inside its space, the table and its keys, the bucket, how a write is one transaction with one revision, how large data travels and where the bytes are kept, the notification channel (on or off by the config), the limits, the one response format and what AWS answers itself, the readings taken where the contract left a choice, the scripts, the costs, the IAM policy of the deploying user. The requirement is doc_storage_req.md, which points to the contract. -->
 
 # Storage Service Implementation
 
@@ -6,22 +6,26 @@ The storage service answers the storage contract (`@react-doc/package/aws-utils/
 
 ```text
 the page (browser)
-   │  https + cors, Authorization: Bearer {access token}
-   ▼
-API Gateway (http api)            checks the token (jwt authorizer on the user pool of _0_auth_cognito),
-   │                              answers the cors preflight, limits the request rate
-   ▼
-Lambda  {prefix}--api             the routes of the contract (backend/)
-   │            │           │
-   ▼            ▼           ▼
-DynamoDB      DynamoDB     S3  {prefix}--data
-user table    {prefix}--data      the bytes kept in object storage,
-(of _0_auth   spaces, partitions, uploads on their way
- _cognito)    items, records,
+   │ https + cors                                  │ wss: the notification channel
+   │ Authorization: Bearer {access token}          │ (only when the config turns it on)
+   │ X-Client-Instance-Id: {id}                    │ ?ticket=… at $connect, frames, $disconnect
+   ▼                                               ▼
+API Gateway (http api) {prefix}--api       API Gateway (websocket api) {prefix}--notify
+   │ checks the token (jwt authorizer on           │ checks nothing: $connect checks the ticket
+   │ the user pool of _0_auth_cognito), the        │
+   │ cors preflight, the request rate              │
+   ▼                                               ▼
+Lambda  {prefix}--api      the routes of the contract (backend/), the frames of the channel;
+   │            │            │                  │      a write posts its notifications to the
+   ▼            ▼            ▼                  ▼      channels, through the websocket api
+DynamoDB      DynamoDB      S3 {prefix}--data   DynamoDB {prefix}--notify
+user table    {prefix}--data   the bytes kept   tickets, channels, their topics
+(of _0_auth   spaces, partitions, in object     (rows ending by themselves)
+ _cognito)    items, records,  storage, uploads
               bytes kept in rows ◄── the page PUTs and GETs large bytes here directly, by signed urls
 ```
 
-Nothing runs while nobody asks: every resource is billed per use ([Costs](#costs)).
+Nothing runs while nobody asks: every resource is billed per use ([Costs](#costs)). The notification channel ([Notifications](#notifications)) adds a websocket api and a table of its own, and only where `doc_storage.notify.enabled` says so.
 
 ## The concepts on AWS
 
@@ -38,7 +42,8 @@ Nothing runs while nobody asks: every resource is billed per use ([Costs](#costs
 The code is split so that the rules of an item need no AWS:
 
 ```text
-backend/lambda_function.py    the door: event of api gateway -> request -> http response
+backend/lambda_function.py    the door: event of api gateway -> request -> http response; an event of the
+                              websocket api -> the notification channel
 backend/storage_service.py    every route; the transactions; reads and writes through two small interfaces
 backend/item_logic.py         the rules of ONE item, pure (no boto3, no clock): the port of the local asset store
 backend/storage_db.py         the table: get, query, transact (thin)
@@ -46,7 +51,7 @@ backend/storage_s3.py         the bucket: put, copy, delete, signed urls (thin)
 backend/time_text.py          the time text 20261020_18495741+09
 ```
 
-`storage_service.py` only knows the two interfaces, so the same service runs on in-memory stand-ins in the local test (`test_memory.py`).
+`storage_service.py` only knows the two interfaces, so the same service runs on in-memory stand-ins in the local test (`test_memory.py`). The lambda is zipped with four standalone modules of `aws_utils`: `id_util.py`, `user_identity_util.py`, `client_instance_util.py` (the header of the client instance) and `notify_channel_util.py` (the channel, generic, with its table and poster, and their in-memory stand-ins).
 
 ## A request
 
@@ -67,8 +72,11 @@ a request arrives at api gateway
           use it                         contract, aws_utils user_identity_util.mfa_refusal_get) no authenticator
                                          app on: -8 mfaSetupRequired; the session signed in before the requirement
                                          or before the app was turned on: -7 mfaSignInRequired
+       -> the client instance            X-Client-Instance-Id: absent ''; out of [0-9a-z]{8,64}: -1
+                                         (aws_utils client_instance_util.client_instance_id_read)
        -> the space                      the row (user id, space key)
        -> the partition, the items       rows whose key starts with the id of that space
+  -> after the route, whatever it answered: what it changed told to the notification channel
 ```
 
 **An account that must use MFA.** An account admin may require MFA of an account through the account service of `_0_auth_cognito`, which writes it into the profile row of the user table (`mfa_required`, `mfa_required_time`, and `mfa_enabled_time`, since when it has seen the authenticator app turned on, absent while it is off: `/_0_auth_cognito/auth_cognito_impl.md#an-account-that-must-use-mfa`). This service only reads them: the lambda keeps the user id of an identity for a few minutes, never the profile, so a session of before the requirement is refused at its very next request although its token is good for an hour. The rule itself is the one function every service of ours calls, so the account service, this service and the share service answer a session alike.
@@ -201,6 +209,39 @@ reading (item/get/list)
 - **The signed GET url** answers with the `contentType` of the item, so a page can hand it to an `<img>`.
 - **An answer with many versions** carries inline data up to `answer_inline_max` (4 MB, the config of the deployment; a lambda answer holds 6 MB), then answers the rest as `dataUrl`. A long answer is sent gzip to a caller that takes it.
 
+## Notifications
+
+The channel of the notification contract (`@react-doc/package/aws-utils/doc/notify-contract.md`) with the topics and events of the storage contract (`storage-contract.md#notifications`). **It is a choice of the deployment**: `doc_storage.notify.enabled` of the config. Off, nothing of it is made (`ensure_architect.py` removes what an earlier run made), the lambda is given no channel, `/status` does not list `notify`, and `POST /notify/ticket` is `-3`; the service works as before. On:
+
+```text
+POST /notify/ticket { space }      an http route like every other (the token, the group, the account, MFA)
+  -> a ticket row: the user id, the client instance of the request, the topic resolved, 60 s
+the page opens wss://{api}.execute-api.{region}.amazonaws.com/main?ticket=…
+  -> $connect (the same lambda)    the ticket used up (a conditional delete: one connection);
+                                   the rows of the channel and of its topic written; else 401
+a write of the service
+  -> request() after the route      what the request changed (Context.change_list, one entry per step)
+                                   merged: one notification per partition, the last revision, the items
+  -> the channels of the space     query s#space#{userId}#{key}; post_to_connection to each, 8 at once
+                                   a channel gone (410) or past its time to live: its rows removed
+the page closes, or api gateway does (idle 10 min, 2 h at most)
+  -> $disconnect                    the rows of the channel removed
+```
+
+| resource | name | what it is |
+| --- | --- | --- |
+| websocket api | `{prefix}--notify` | routed by `$request.body.action`: `$connect`, `$disconnect`, and the two-way `subscribe`, `unsubscribe`, `ping`, `$default` (a route response `$default` sends the answer of the lambda back as a frame). Stage `main` (a websocket api has no `$default` stage), with its request rate limit (`notify.throttle`) |
+| table | `{prefix}--notify` | tickets, channels and their topics (`notify_channel_util.py` lists the rows); billed per request; a time to live on `ttl` ends the rows of a channel whose `$disconnect` never came (3 hours, more than a channel lives) |
+| permission | `apigateway-notify-invoke` | the websocket api may invoke the lambda, beside `apigateway-invoke` of the http api |
+| the lambda | `{prefix}--api` | the same function: `TABLE_NOTIFY` and `NOTIFY_ENDPOINT` (the https endpoint of the stage, to post to a channel) in its environment, `notify` in `SERVICE_CONFIG` |
+
+- **The write path tells, not a stream of the table.** A write knows its actor (the user id, the client instance of the request) and its revision; a stream of the table would carry whole item rows (up to 400 KB) and bytes kept in rows, and needs a second consumer. So the request that wrote posts its notifications itself, after its answer is made and before the lambda returns. With no channel on the space it costs one query of the notify table; each channel costs one post of some 20 ms, in parallel.
+- **Never fails a write.** The notification is a hint; a failure to tell is logged and swallowed, and the page reads at its next refresh or when its channel opens again.
+- **The backend does not filter the sender**: the actor's own channels are told too, and the page compares the client instance (`@react-doc/main/doc_page_impl_client_instance.md`).
+- **One topic, the space.** `space/{key}` is filed under `space#{userId}#{key}`: the account of the ticket and the key, whether the space exists yet or not. A ticket and a subscription only resolve topics of the account that asks, so a channel never hears of another account.
+- **A request of many steps tells once**: `group/move` of a large group tells its last revision, with the first 100 items it moved (`isItemIdListComplete: false`).
+- **The lambda posts with short timeouts** (2 s to connect, 3 s to read, no second attempt): a write waits for its posts.
+
 ## Limits
 
 The limits are config of the deployment (`config.yaml`, `doc_storage.limit`), handed to the lambda in its environment and answered by `/status` and `/account`.
@@ -214,6 +255,7 @@ The limits are config of the deployment (`config.yaml`, `doc_storage.limit`), ha
 | `spaceCountMax` | 20 | making one space more: `-10` |
 | `spaceSizeMax` | 1 GB | a write that makes the bytes of every version in the space pass it: `-10` (also refused early by `upload/begin`) |
 | `itemMetaSizeMax` | 350 KB (at most 380 KB) | a write that makes the metadata of one item pass it: `-10`. Taken up by the contract after the service had it: [Readings of the contract](#readings-of-the-contract) |
+| `notifyTopicMax` | 20 (`notify.topic_max`; answered only with the channel on) | a ticket or a subscription giving one channel more topics: `-10` |
 
 Beside them: the request rate of the api (`throttle`: 20 a second, 40 at once; api gateway answers `429`), and `-10` with `data.limit: "answerSizeMax"` for an answer the lambda could not send (over 5.8 MB after gzip; in practice the index of a partition with a very long history).
 
@@ -305,16 +347,22 @@ Where the contract left a choice, or could not be met as written, the reading ta
 Everything the service has on AWS is made, changed and removed by the scripts of this folder, never by hand; the temp stack of the test is made by the same functions as the real one.
 
 ```text
-ensure_architect.py                 the stack: table -> bucket (cors, lifecycle, tag) -> role -> lambda
-                                    -> http api (cors, authorizer, routes, rate limit); saves config_gen.yaml
+ensure_architect.py                 the stack: table -> bucket (cors, lifecycle, tag) -> [notify table, websocket api]
+                                    -> role -> lambda -> http api (cors, authorizer, routes, rate limit)
+                                    -> [routes, stage, permission of the websocket api]; saves config_gen.yaml.
+                                    with notify off: removes the websocket api, its permission, the notify table
 ensure_architect.py --delete all    removes all of it (typed confirm-YYYYMMDD); --assume-prefix for an old prefix
 check_deploy.py                     the deployed stack, read only: what it answers over https (status, cors,
-                                    401), and every resource held against what the ensure script would make
+                                    401, a websocket handshake without a ticket refused), and every resource held
+                                    against what the ensure script would make (the channel too, or its absence)
 test_item_logic.py                  the rules of an item: pure, no aws, under a second
 test.py local                       the contract flow on in-memory stand-ins, the writes of several transactions,
-                                    a write tried again after its item changed its storagePreference
-test.py                             (backend) a temp stack on aws from zero -> the contract flow through the
-                                    temp lambda, the signed urls over https -> removal
+                                    a write tried again after its item changed its storagePreference; the channel
+                                    on stand-ins (a request of many writes told once, a ticket expiring, a channel
+                                    gone), and a service without the channel
+test.py                             (backend) a temp stack on aws from zero, always with the channel -> the
+                                    contract flow through the temp lambda, the signed urls over https, real
+                                    websockets on the channel (python package websockets) -> removal
 test.py api                         the https part of check_deploy.py
 test.py --clean                     removes what earlier test runs left behind
 ```
@@ -334,6 +382,7 @@ There is no fixed fee: an idle deployment costs the bytes it stores.
 | DynamoDB, on demand | read and write units, bytes stored | a write is one transaction (twice the write units of its rows): the partition, the space, the item, and the bytes when they are kept in a row, so it costs with the size of the item's metadata and of the data, a unit per KB. Reading the index of a partition costs with the metadata of all its items |
 | S3 | bytes stored, requests, bytes sent out to the internet | versions kept in object storage (large ones, and small ones of an item that prefers it or that pass `dataRowAutoMax`): a put or a copy when written, a get by the lambda to answer a small one inline; a page downloading large ones is the one cost that grows with use without passing the lambda |
 | CloudWatch Logs | bytes written and stored | three short lines per request. The log group keeps them without an end |
+| API Gateway websocket api (with notify on) | connection minutes, messages | a page holding a partition of a point that asks for notifications keeps one connection while it is open; every notification is a message to every channel of its space, and a ping every 5 minutes is one more. The lambda runs for `$connect`, `$disconnect`, each frame of a page, and posts within the request that wrote |
 
 The limits bound the bill of one account: `spaceCountMax` × `spaceSizeMax` bytes stored, `dataSizeMax` per upload, the request rate of the api.
 
@@ -350,6 +399,7 @@ What the scripts of this sub-project call, beside the account-level statements o
       "Effect": "Allow",
       "Action": [
         "dynamodb:DescribeTable", "dynamodb:CreateTable", "dynamodb:DeleteTable",
+        "dynamodb:DescribeTimeToLive", "dynamodb:UpdateTimeToLive",
         "dynamodb:Scan", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"
       ],
       "Resource": [
@@ -385,7 +435,7 @@ What the scripts of this sub-project call, beside the account-level statements o
       "Action": [
         "lambda:GetFunction", "lambda:CreateFunction", "lambda:DeleteFunction",
         "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration",
-        "lambda:AddPermission", "lambda:GetPolicy", "lambda:InvokeFunction"
+        "lambda:AddPermission", "lambda:GetPolicy", "lambda:RemovePermission", "lambda:InvokeFunction"
       ],
       "Resource": "arn:aws:lambda:<region>:<account-id>:function:<prefix>*"
     },
@@ -413,13 +463,13 @@ What the scripts of this sub-project call, beside the account-level statements o
 
 Why each block exists:
 
-- **DocStorageTable**: the data table, and for the test its temp tables: `Scan` counts the rows a purge left (none), the item actions make the account that is turned off in the temp user table.
+- **DocStorageTable**: the data table and the notify table (its time to live), and for the test its temp tables: `Scan` counts the rows a purge left (none), the item actions make the account that is turned off in the temp user table.
 - **DocStorageBucket**: the bucket with its rules; the delete actions empty it before `--delete all` and after a test.
-- **DocStorageRole**, **DocStorageLambda**, **DocStorageHttpApi**: the role (passed to the lambda), the lambda (invoked by the test), the http api. The `Get…` and `List…` actions are what `check_deploy.py` reads.
+- **DocStorageRole**, **DocStorageLambda**, **DocStorageHttpApi**: the role (passed to the lambda), the lambda (invoked by the test; `RemovePermission` when the channel is turned off or its api made again), the http api and the websocket api (both are `/apis`). The `Get…` and `List…` actions are what `check_deploy.py` reads.
 - **DocStorageLogGroup**: a lambda leaves its log group behind when it is deleted. Without this statement `test.py` and `--delete all` report the log group as left behind and go on; `test.py --clean` removes the ones left once it is attached.
 - **DocStorageResidueDiscovery**: `test.py --clean` finds buckets and log groups by name.
 
-The lambda itself runs as its own role, which `ensure_architect.py` writes (`role_policy_build`): its logs, `GetItem` / `Query` / `PutItem` on the user table, the rows of the data table, the objects of the data bucket.
+The lambda itself runs as its own role, which `ensure_architect.py` writes (`role_policy_build`): its logs, `GetItem` / `Query` / `PutItem` on the user table, the rows of the data table, the objects of the data bucket; with the channel on, the rows of the notify table and `execute-api:ManageConnections` on the websocket api (posting to a channel).
 
 ## Files
 
@@ -427,7 +477,7 @@ The lambda itself runs as its own role, which `ensure_architect.py` writes (`rol
 _5_doc_storage/
 ├── doc_storage_req.md       the requirement: the contract, and what this repository asks on top
 ├── doc_storage_impl.md      this document
-├── config.yaml              example config: the prefix, the group, the limits, the lambda
+├── config.yaml              example config: the prefix, the group, the limits, the channel (off), the lambda
 ├── config.0.yaml            authentic config (not in git)
 ├── config_gen.py            config loading, the resource names, the config handed to the lambda
 ├── config_gen.yaml          written by ensure_architect.py (not in git): the api endpoint, the names
@@ -437,5 +487,6 @@ _5_doc_storage/
 ├── test_flow.py             the contract flow, shared by local and backend
 ├── test_item_logic.py       unit test of the rules of an item
 ├── test_memory.py           in-memory stand-ins of the table and the bucket
-└── backend/                 the lambda (zipped with aws_utils id_util.py and user_identity_util.py)
+└── backend/                 the lambda (zipped with aws_utils id_util.py, user_identity_util.py,
+                             client_instance_util.py, notify_channel_util.py)
 ```

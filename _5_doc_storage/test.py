@@ -2,11 +2,13 @@
 # (test_flow.py, route by route); the items say where it runs:
 #
 #   backend  (default) needs no deployed architecture: creates a TEMPORARY
-#            stack from zero (table, bucket, user table, lambda) under the
+#            stack from zero (table, bucket, user table, lambda, and the
+#            notification channel: its table and websocket api) under the
 #            prefix {prefix}-temp-{timestamp}, runs the flow through the temp
 #            lambda with fabricated authorizer claims (what api gateway hands
 #            the lambda after it checked a token), PUTs and GETs the signed s3
-#            urls over https as a browser does, then removes every temp
+#            urls over https as a browser does, opens real websockets on the
+#            channel and hears the writes of the flow, then removes every temp
 #            resource. this reproduces ensurement, operation and removal of
 #            the architecture.
 #            the users are fabricated too: the temp stack has its own user
@@ -75,9 +77,11 @@ from aws_utils import (
     check_count,
     denied_record,
     denied_report,
+    http_api_delete,
     id_generate,
     id_ms48_generate,
     lambda_delete,
+    lambda_invoke_permission_ensure,
     lambda_log_group_delete,
     lambda_role_delete,
     step,
@@ -85,8 +89,11 @@ from aws_utils import (
     table_ensure,
     timestamp_resource_make,
     user_ensure,
+    websocket_api_ensure,
+    websocket_endpoint_build,
 )
 from config_gen import (
+    NOTIFY_STAGE,
     aws_client_make,
     cognito_gen_load,
     config_load,
@@ -98,13 +105,18 @@ from botocore.exceptions import ClientError
 from test_flow import (
     ANSWER_INLINE_MAX_TEST,
     AUTH_TIME_SEC,
+    INSTANCE_A1,
     LIMIT_TEST,
+    NOTIFY_TOPIC_MAX_TEST,
     OWNER_REF,
     OWNER_TYPE_ID,
     FlowEnv,
     envelope_problem_get,
+    flow_notify,
     flow_run,
+    flow_status,
     item_read,
+    notification_list_of,
     ok,
     refused,
 )
@@ -166,12 +178,27 @@ def test_run(args):
 
 class FlowEnvLocal(FlowEnv):
     """the service on in-memory stand-ins; a request and its answer still
-    pass through json, as over the wire."""
+    pass through json, as over the wire. is_notify: with the notification
+    channel, its table and the channels in memory too (a channel is a
+    connection id; what the service posts to it is kept by PosterMemory)."""
 
-    def __init__(self):
-        from storage_service import StorageService
+    def __init__(self, is_notify=True):
+        from notify_channel_util import NotifyChannel, NotifyTableMemory, PosterMemory
+        from storage_service import StorageService, notify_topic_resolve
         from test_memory import MemoryBucket, MemoryDb
 
+        self.is_notify = is_notify
+        # what the clock of the channel is moved by (a ticket left to expire)
+        self.clock_offset_ms = 0
+        self.connection_count = 0
+        self.notify_table = NotifyTableMemory()
+        self.poster = PosterMemory()
+        self.notify = NotifyChannel(
+            self.notify_table, self.poster,
+            {"url": "memory://notify", "topicMax": NOTIFY_TOPIC_MAX_TEST},
+            notify_topic_resolve,
+            time_ms_get=lambda: int(time.time() * 1000) + self.clock_offset_ms,
+        ) if is_notify else None
         self.db = MemoryDb()
         self.bucket = MemoryBucket()
         self.claims_by_user = {name: claims_build(name, f"sub-{name}") for name in USER_NAME_LIST}
@@ -196,18 +223,40 @@ class FlowEnvLocal(FlowEnv):
             user_get=lambda claims: user_by_sub[claims["sub"]],
             id_make=id_ms48_generate,
             id_random_make=id_generate,
+            notify=self.notify,
         )
 
-    def call(self, method, path, args=None, user="a", is_time_left=None):
+    def call(self, method, path, args=None, user="a", is_time_left=None, header_dict=None):
         args = json.loads(json.dumps(args if args is not None else {}))
         query = {key: str(value) for key, value in args.items()} if method == "GET" and isinstance(args, dict) else {}
         # the service prints the trace of a failure nobody foresaw; the ones
         # the flow makes on purpose are not shown
         with contextlib.redirect_stderr(io.StringIO() if user == "broken" else sys.stderr):
             status, answer = self.service.request(
-                method, path, query, args if method != "GET" else {}, self.claims_by_user.get(user), is_time_left
+                method, path, query, args if method != "GET" else {}, self.claims_by_user.get(user), is_time_left,
+                header_dict or {},
             )
         return status, json.loads(json.dumps(answer))
+
+    def websocket_event(self, route_key, connection_id, **rest):
+        return self.notify.handle(dict({"requestContext": {"routeKey": route_key, "connectionId": connection_id}}, **rest))
+
+    def channel_open(self, ticket):
+        self.connection_count += 1
+        connection_id = f"conn{self.connection_count:04d}="
+        answer = self.websocket_event("$connect", connection_id, queryStringParameters={"ticket": ticket})
+        return connection_id if answer["statusCode"] == 200 else None
+
+    def channel_wait(self, handle, count, sec):
+        # the service posts within the request: what it posted is there already
+        return self.poster.frame_list_take(handle)
+
+    def channel_send(self, handle, frame):
+        answer = self.websocket_event(frame.get("action") or "$default", handle, body=json.dumps(frame))
+        return json.loads(answer["body"])
+
+    def channel_close(self, handle):
+        self.websocket_event("$disconnect", handle)
 
     def upload(self, url, header_map, data):
         return self.bucket.url_put_send(url, header_map, data)
@@ -232,7 +281,55 @@ def test_local():
     flow_local_long(env)
     flow_local_id(env)
     flow_local_attempt(env)
+    flow_local_notify(env)
     test_local_door()
+    step("local: a deployment without the notification channel")
+    env_plain = FlowEnvLocal(is_notify=False)
+    flow_status(env_plain)
+    flow_notify(env_plain)
+
+
+def flow_local_notify(env):
+    """what the notification channel does that the flow does not reach on aws
+    in a few seconds: a request of many writes told once, a ticket expiring,
+    a channel gone without saying goodbye, the rows of a channel removed."""
+    step("local: notify: a write in several steps is told once")
+    header = {"X-Client-Instance-Id": INSTANCE_A1}
+    channel = env.channel_open(ok(env, "POST", "/notify/ticket", {"space": "many"})["ticket"])
+    identity = {"space": "many", "ownerRef": OWNER_REF, "ownerTypeId": OWNER_TYPE_ID, "partition": "real"}
+    place = {"space": "many", "partitionId": ok(env, "POST", "/partition/create", identity)["partition"]["partitionId"]}
+    for index in range(130):
+        ok(env, "POST", "/item/create", dict(place, lang="md", text=f"item {index}", groupPath="big"))
+    check(len(notification_list_of(env.channel_wait(channel, 131, 0))) == 131, "131 writes, 131 notifications")
+    data = ok(env, "POST", "/group/move", dict(place, groupPathFrom="big", groupPathTo="moved"), header_dict=header)
+    notification_list = notification_list_of(env.channel_wait(channel, 3, 0))
+    check(len(notification_list) == 1 and notification_list[0]["detail"]["revision"] == data["revision"],
+          f"a group/move of 130 items in 3 transactions: one notification, of its last revision {data['revision']}")
+    detail = notification_list[0]["detail"]
+    check(len(detail["itemIdList"]) == 100 and detail["isItemIdListComplete"] is False, "the first 100 items, and it says there were more")
+
+    step("local: notify: a channel gone without $disconnect is forgotten at the next notification")
+    channel_gone = env.channel_open(ok(env, "POST", "/notify/ticket", {"space": "many"})["ticket"])
+    env.poster.gone_set.add(channel_gone)
+    row_count = len(env.notify_table.row_by_key)
+    ok(env, "POST", "/item/create", dict(place, lang="md", text="one more"))
+    check(len(notification_list_of(env.channel_wait(channel, 1, 0))) == 1, "the open channel is told")
+    check(len(env.notify_table.row_by_key) == row_count - 3, "the rows of the gone one are removed: itself, its topic, its subscription")
+
+    step("local: notify: a ticket expires")
+    ticket = ok(env, "POST", "/notify/ticket", {"space": "many"})["ticket"]
+    env.clock_offset_ms = 61000
+    try:
+        check(env.channel_open(ticket) is None, "a ticket older than ticketExpireSec opens nothing")
+    finally:
+        env.clock_offset_ms = 0
+
+    step("local: notify: closing a channel removes its rows")
+    env.channel_close(channel)
+    ok(env, "POST", "/space/delete", {"space": "many", "isPurged": True})
+    left_list = [key for key in env.notify_table.row_by_key if not key[0].startswith("k#")]
+    check(left_list == [], f"no channel, topic or subscription row is left: {left_list}")
+    check(env.poster.frame_list_by_id.get(channel) is None, "and nothing was posted to it after it closed")
 
 
 def flow_local_attempt(env):
@@ -422,10 +519,15 @@ def test_api():
 
 class FlowEnvAws(FlowEnv):
     """the temp stack: requests are invocations of the temp lambda with the
-    event api gateway would hand it; the signed urls are used over https."""
+    event api gateway would hand it; the signed urls are used over https; a
+    channel is a real websocket on the websocket api of the temp stack."""
+
+    is_notify = True
 
     def __init__(self, lambda_client, s3, dynamodb, names, claims_by_user):
         self.response_last = None
+        # frames a channel got while an answer was waited for: { id(ws): [frame] }
+        self.frame_held_by_id = {}
         self.lambda_client = lambda_client
         self.s3 = s3
         self.dynamodb = dynamodb
@@ -490,6 +592,45 @@ class FlowEnvAws(FlowEnv):
 
     def profile_set(self, user, field_dict):
         user_profile_set(self.dynamodb, self.names["table_user"], self.claims_by_user[user], field_dict)
+
+    def channel_open(self, ticket):
+        from websockets.sync.client import connect
+
+        try:
+            return connect(f"{self.names['notify_url']}?ticket={ticket}", open_timeout=15)
+        except Exception as error:
+            # a refused handshake is what the flow asks for; anything else is shown
+            if not any(code in str(error) for code in ("HTTP 400", "HTTP 401", "HTTP 403")):
+                print(f"  (the handshake failed: {type(error).__name__}: {error})")
+            return None
+
+    def channel_wait(self, handle, count, sec):
+        frame_list = self.frame_held_by_id.pop(id(handle), [])
+        time_end = time.time() + sec
+        while len(frame_list) < count:
+            time_left = time_end - time.time()
+            if time_left <= 0:
+                break
+            try:
+                frame_list.append(json.loads(handle.recv(timeout=time_left)))
+            except TimeoutError:
+                break
+        return frame_list
+
+    def channel_send(self, handle, frame):
+        request_id = frame.get("requestId") or f"t{time.time_ns()}"
+        handle.send(json.dumps(dict(frame, requestId=request_id)))
+        time_end = time.time() + 15
+        while time.time() < time_end:
+            frame_got = json.loads(handle.recv(timeout=max(0.1, time_end - time.time())))
+            data = frame_got.get("data") or {}
+            if data.get("kind") == "answer" and data.get("requestId") == request_id:
+                return frame_got
+            self.frame_held_by_id.setdefault(id(handle), []).append(frame_got)
+        raise TestFail(f"the channel did not answer {frame}")
+
+    def channel_close(self, handle):
+        handle.close()
 
 
 def names_temp_build(config, prefix_temp):
@@ -565,10 +706,13 @@ def test_backend(config):
     """create the temp architecture from zero -> run the contract flow ->
     remove it."""
     from ensure_architect import (
+        PERMISSION_ID_NOTIFY,
         api_lambda_ensure,
         api_role_ensure,
         data_bucket_ensure,
         data_table_ensure,
+        notify_routes_ensure,
+        notify_table_ensure,
     )
 
     prefix_temp = f"{config['name_prefix']}-temp-{timestamp_resource_make()}"
@@ -580,16 +724,16 @@ def test_backend(config):
     logs = aws_client_make(config, "logs")
     s3 = aws_client_make(config, "s3")
     sts = aws_client_make(config, "sts")
+    apigw = aws_client_make(config, "apigatewayv2")
 
     temp_resources_absent_check(dynamodb, lambda_client, s3, names)
     sub_suffix = timestamp_resource_make()
     claims_by_user = {name: claims_build(name, f"test-{name}-{sub_suffix}") for name in USER_NAME_LIST}
 
-    # the limits of the temp stack are the small ones of the flow
-    service_config = service_config_build(config, cognito_gen_load())
-    service_config["groupAccess"] = GROUP_ACCESS
-    service_config["limit"] = dict(LIMIT_TEST)
-    service_config["answerInlineMax"] = ANSWER_INLINE_MAX_TEST
+    # the temp stack always has the notification channel, whatever the config
+    # of the deployment says: the test is of the whole service
+    config_notify = json.loads(json.dumps(config))
+    config_notify["doc_storage"]["notify"] = dict(config["doc_storage"].get("notify") or {}, enabled=True)
 
     try:
         step(f"backend: create temp architecture, prefix {prefix_temp}")
@@ -597,14 +741,29 @@ def test_backend(config):
         account_id = sts.get_caller_identity()["Account"]
         data_table_ensure(dynamodb, names["table_data"])
         user_table_temp_ensure(dynamodb, names["table_user"])
+        notify_table_ensure(dynamodb, names["table_notify"])
         data_bucket_ensure(
             s3, names["bucket_data"], region, prefix_temp, config["doc_storage"]["data"]["upload_keep_day"]
         )
-        role_arn = api_role_ensure(iam, names, region, account_id)
+        notify_api_id, notify_api_endpoint = websocket_api_ensure(apigw, names["websocket_api"])
+        names["notify_url"], notify_endpoint = websocket_endpoint_build(notify_api_endpoint, NOTIFY_STAGE)
+        # the limits of the temp stack are the small ones of the flow
+        service_config = service_config_build(config_notify, cognito_gen_load(), names["notify_url"])
+        service_config["groupAccess"] = GROUP_ACCESS
+        service_config["limit"] = dict(LIMIT_TEST)
+        service_config["answerInlineMax"] = ANSWER_INLINE_MAX_TEST
+        service_config["notify"]["topicMax"] = NOTIFY_TOPIC_MAX_TEST
+        role_arn = api_role_ensure(iam, names, region, account_id, notify_api_id)
         # on the first run ever the role is made here: the creation of the
         # lambda is tried again until lambda can assume it (minutes)
-        api_lambda_ensure(lambda_client, names, config, role_arn, service_config)
+        lambda_arn = api_lambda_ensure(
+            lambda_client, names, config, role_arn, service_config, notify_endpoint=notify_endpoint
+        )
         lambda_client.get_waiter("function_active_v2").wait(FunctionName=names["lambda_function"])
+        notify_routes_ensure(apigw, notify_api_id, lambda_arn, region, config_notify["doc_storage"]["notify"]["throttle"])
+        lambda_invoke_permission_ensure(
+            lambda_client, names["lambda_function"], region, account_id, notify_api_id, PERMISSION_ID_NOTIFY
+        )
         user_profile_set(dynamodb, names["table_user"], claims_by_user["disabled"], {"status": "disabled"})
         # the reused role had its inline policy rewritten above for the temp
         # resources of this run; give iam a moment to propagate it
@@ -615,7 +774,7 @@ def test_backend(config):
         flow_run(env)
     finally:
         step("backend: remove temp architecture")
-        error_list = temp_resource_set_delete(dynamodb, lambda_client, logs, s3, names)
+        error_list = temp_resource_set_delete(dynamodb, lambda_client, logs, s3, names, apigw)
         if error_list and sys.exc_info()[0] is None:
             raise error_list[0]
 
@@ -696,11 +855,13 @@ def resource_list_delete(operation_list):
     return error_list
 
 
-def temp_resource_set_delete(dynamodb, lambda_client, logs, s3, names):
+def temp_resource_set_delete(dynamodb, lambda_client, logs, s3, names, apigw):
     """the temp stack of one run. the execution role is intentionally NOT
     deleted: it is reused across runs (see the head of this file); --clean
     removes it together with everything else."""
     return resource_list_delete([
+        (http_api_delete, apigw, names["websocket_api"]),
+        (table_delete, dynamodb, names["table_notify"]),
         (lambda_delete, lambda_client, names["lambda_function"]),
         (lambda_log_group_delete, logs, names["lambda_function"]),
         (table_delete, dynamodb, names["table_data"]),
@@ -735,8 +896,19 @@ def test_resources_clean(config):
         table_name
         for page in dynamodb.get_paginator("list_tables").paginate()
         for table_name in page["TableNames"]
-        if table_name.startswith(name_marker) and table_name.endswith(("--data", "--user"))
+        if table_name.startswith(name_marker) and table_name.endswith(("--data", "--user", "--notify"))
     ]
+    apigw = aws_client_make(config, "apigatewayv2")
+    websocket_api_name_list = []
+    params = {}
+    while True:
+        page = apigw.get_apis(**params)
+        websocket_api_name_list += [
+            api["Name"] for api in page["Items"] if api["Name"].startswith(name_marker) and api["Name"].endswith("--notify")
+        ]
+        if "NextToken" not in page:
+            break
+        params["NextToken"] = page["NextToken"]
     bucket_name_list = [
         bucket["Name"]
         for bucket in s3.list_buckets()["Buckets"]
@@ -753,7 +925,7 @@ def test_resources_clean(config):
 
     resource_count = (
         len(function_name_list) + len(role_name_list) + len(table_name_list) + len(bucket_name_list)
-        + len(log_function_name_list)
+        + len(log_function_name_list) + len(websocket_api_name_list)
     )
     step(f"clean test resources matching {name_marker}*")
     if resource_count == 0:
@@ -762,7 +934,8 @@ def test_resources_clean(config):
 
     print(f"  found {resource_count} resource(s)")
     error_list = resource_list_delete(
-        [(lambda_delete, lambda_client, name) for name in function_name_list]
+        [(http_api_delete, apigw, name) for name in websocket_api_name_list]
+        + [(lambda_delete, lambda_client, name) for name in function_name_list]
         + [(lambda_log_group_delete, logs, name) for name in log_function_name_list]
         + [(lambda_role_delete, iam, name) for name in role_name_list]
         + [(table_delete, dynamodb, name) for name in table_name_list]
@@ -780,7 +953,7 @@ def temp_resources_absent_check(dynamodb, lambda_client, s3, names):
     """suspend the test if a resource instance with the name and type of a
     temp resource to be created exists already. the execution role is not
     checked: it is expected to persist across runs."""
-    for table_name in (names["table_data"], names["table_user"]):
+    for table_name in (names["table_data"], names["table_user"], names["table_notify"]):
         try:
             dynamodb.describe_table(TableName=table_name)
             raise SystemExit(f"test suspended: table already exists: {table_name}")

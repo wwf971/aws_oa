@@ -19,6 +19,13 @@
 #   env.object_key_list()                the keys of the bucket (to see what is left behind)
 #   env.row_count()                      the rows of the table
 #   env.limit, env.answer_inline_max     the limits the stack under test was given
+#   env.is_notify                        the stack has the notification channel
+#   env.channel_open(ticket)             a channel opened with a ticket -> a handle, or None
+#                                        when the handshake is refused
+#   env.channel_wait(handle, count, sec) the frames the channel got, until count or sec passed
+#   env.channel_send(handle, frame)      a frame of the page -> the frame answering it
+#   env.channel_close(handle)
+#   env.call(..., header_dict=)          the headers of a request (X-Client-Instance-Id)
 #
 # every answer of every request of the flow goes through call(), which holds
 # it against the one response format of the service: a json object
@@ -31,6 +38,13 @@ import threading
 from aws_utils import TestFail, check, step
 
 from storage_service import ROUTE_DICT
+
+# the client instances of the flow (doc_page_impl_client_instance.md): two
+# tabs of account a, and one of account b
+INSTANCE_A1 = "a1a1a1a1a1a1a1a1"
+INSTANCE_A2 = "a2a2a2a2a2a2a2a2"
+INSTANCE_B = "b0b0b0b0b0b0b0b0"
+NOTIFY_TOPIC_MAX_TEST = 4
 
 # the limits of the stack under test: small, so reaching them is cheap.
 # dataRowAutoMax is above the bytes the other sections write inline (at most
@@ -60,8 +74,21 @@ MINUTE_MS = 60000
 class FlowEnv:
     limit = LIMIT_TEST
     answer_inline_max = ANSWER_INLINE_MAX_TEST
+    is_notify = False
 
-    def call(self, method, path, args=None, user="a"):
+    def call(self, method, path, args=None, user="a", header_dict=None):
+        raise NotImplementedError
+
+    def channel_open(self, ticket):
+        raise NotImplementedError
+
+    def channel_wait(self, handle, count, sec):
+        raise NotImplementedError
+
+    def channel_send(self, handle, frame):
+        raise NotImplementedError
+
+    def channel_close(self, handle):
         raise NotImplementedError
 
     def upload(self, url, header_map, data):
@@ -107,9 +134,9 @@ def envelope_problem_get(status, answer):
     return ""
 
 
-def call(env, method, path, args=None, user="a"):
+def call(env, method, path, args=None, user="a", header_dict=None):
     """env.call, with the answer held against the response format."""
-    status, answer = env.call(method, path, args, user)
+    status, answer = env.call(method, path, args, user, header_dict=header_dict)
     problem = envelope_problem_get(status, answer)
     if problem:
         raise TestFail(f"{method} {path} {args} (user {user}) is not answered as {{ code, message, data }}: {problem}: {answer}")
@@ -117,18 +144,18 @@ def call(env, method, path, args=None, user="a"):
     return status, answer
 
 
-def ok(env, method, path, args=None, user="a"):
+def ok(env, method, path, args=None, user="a", header_dict=None):
     """a request that must be done: its data."""
-    status, answer = call(env, method, path, args, user)
+    status, answer = call(env, method, path, args, user, header_dict)
     if status != 200 or answer.get("code") != 0:
         raise TestFail(f"{method} {path} {args} is not done: http {status} {answer}")
     return answer["data"]
 
 
-def refused(env, code, http_status, text, method, path, args=None, user="a", **data_expected):
+def refused(env, code, http_status, text, method, path, args=None, user="a", header_dict=None, **data_expected):
     """a request that must be refused with that code and http status (and
     that data.reason / data.limit)."""
-    status, answer = call(env, method, path, args, user)
+    status, answer = call(env, method, path, args, user, header_dict)
     is_ok = status == http_status and answer.get("code") == code
     for key, value in data_expected.items():
         is_ok = is_ok and (answer.get("data") or {}).get(key) == value
@@ -157,6 +184,7 @@ def flow_run(env):
     flow_import(env, state)
     flow_concurrent(env, state)
     flow_remove_and_purge(env, state)
+    flow_notify(env)
     step("one response format: every answer of the flow")
     check(ENVELOPE_COUNT[0] > 0, f"all {ENVELOPE_COUNT[0]} answers of the flow were {{ code, message, data }}, code an integer, no other key")
 
@@ -168,13 +196,18 @@ def flow_status(env):
     step("status: answered without a token")
     data = ok(env, "GET", "/status", user=None)
     check(data["service"] == "react-doc-storage" and data["contractVersion"] == 1, "service and contractVersion")
-    check(data["apiSetList"] == ["item", "partition", "cache", "auth"], "apiSetList, without notify")
+    api_set_list = ["item", "partition", "cache", "auth"] + (["notify"] if env.is_notify else [])
+    check(data["apiSetList"] == api_set_list, f"apiSetList, {'with' if env.is_notify else 'without'} notify: {data['apiSetList']}")
+    check(data.get("clientInstanceHeader") == "X-Client-Instance-Id", "it says it takes the header of the client instance")
     auth = data["auth"]
     check(auth["kind"] == "cognito" and auth["region"] and auth["userPoolId"] and isinstance(auth["clientIdList"], list) and auth["clientIdList"],
           f"auth says the user pool the service trusts: {auth}")
     for name in ("dataInlineMax", "dataRowAutoMax", "dataSizeMax", "itemMetaSizeMax", "requestListMax", "spaceCountMax", "spaceSizeMax"):
         check(data["limit"].get(name) == env.limit[name], f"limit.{name} is the config of the deployment")
-    check(sorted(data["limit"]) == sorted(env.limit), f"and no other: {sorted(data['limit'])}")
+    limit_name_list = sorted(env.limit) + (["notifyTopicMax"] if env.is_notify else [])
+    check(sorted(data["limit"]) == sorted(limit_name_list), f"and no other: {sorted(data['limit'])}")
+    if env.is_notify:
+        check(data["limit"]["notifyTopicMax"] == NOTIFY_TOPIC_MAX_TEST, "limit.notifyTopicMax")
 
 
 def flow_account(env):
@@ -1083,3 +1116,135 @@ def flow_remove_and_purge(env, state):
     check(env.object_key_list() == [], "the bucket is empty")
     row_count = env.row_count()
     check(row_count == 2, f"the table holds the two account rows only: {row_count}")
+
+
+# ------------------------------------------------------------- notifications
+
+
+def notification_list_of(frame_list):
+    """the notifications among the frames of a channel, as their data."""
+    return [frame["data"] for frame in frame_list if (frame.get("data") or {}).get("kind") == "notification"]
+
+
+def frame_check(frame, text):
+    """a frame of the service is in the one format, like every answer."""
+    problem = envelope_problem_get(200 if frame.get("code") == 0 else 400, frame)
+    if problem:
+        raise TestFail(f"{text}: the frame is not {{ code, message, data }}: {problem}: {frame}")
+    ENVELOPE_COUNT[0] += 1
+
+
+def flow_notify(env):
+    """the notification channel (notify-contract.md, storage-contract.md#notifications):
+    a ticket, channels of two tabs of one account and of another account,
+    the notifications of every kind of write with their actor, the frames of
+    the page, a ticket used twice."""
+    header_a1 = {"X-Client-Instance-Id": INSTANCE_A1}
+    header_a2 = {"x-client-instance-id": INSTANCE_A2}
+    step("notify: the client instance of a request")
+    refused(env, -1, 400, "a client instance id out of its grammar", "GET", "/account", header_dict={"X-Client-Instance-Id": "Not-An-Id"})
+    ok(env, "GET", "/account", header_dict=header_a1)
+    if not env.is_notify:
+        step("notify: a deployment without the channel")
+        refused(env, -3, 404, "a ticket of a deployment without the channel", "POST", "/notify/ticket", {"space": "notify"})
+        return
+
+    step("notify: tickets")
+    refused(env, -7, 401, "a ticket without a token", "POST", "/notify/ticket", {"space": "notify"}, user=None)
+    refused(env, -8, 403, "a ticket of an account without the group", "POST", "/notify/ticket", {"space": "notify"}, user="nogroup", reason="groupRequired")
+    refused(env, -1, 400, "a topic of no form", "POST", "/notify/ticket", {"topicList": ["space/Not A Key"]})
+    refused(env, -1, 400, "a topic the service does not have", "POST", "/notify/ticket", {"topicList": ["account/me"]})
+    refused(env, -1, 400, "a topic twice", "POST", "/notify/ticket", {"topicList": ["space/x", "space/x"]})
+    refused(env, -10, 413, "more topics than a channel hears", "POST", "/notify/ticket",
+            {"topicList": [f"space/s{index}" for index in range(NOTIFY_TOPIC_MAX_TEST + 1)]}, limit="notifyTopicMax")
+    ticket_a1 = ok(env, "POST", "/notify/ticket", {"space": "notify"}, header_dict=header_a1)
+    check(sorted(ticket_a1) == ["pingIntervalSec", "ticket", "timeExpire", "topicList", "url"], f"a ticket: {sorted(ticket_a1)}")
+    check(ticket_a1["topicList"] == ["space/notify"] and ticket_a1["url"].startswith(("wss://", "memory://")) and len(ticket_a1["ticket"]) == 32,
+          "space alone stands for the topic space/{key}; the url of the channel; 32 characters")
+    ticket_a2 = ok(env, "POST", "/notify/ticket", {"topicList": ["space/notify"]}, header_dict=header_a2)
+    ticket_b = ok(env, "POST", "/notify/ticket", {"space": "notify"}, user="b", header_dict={"X-Client-Instance-Id": INSTANCE_B})
+    ticket_empty = ok(env, "POST", "/notify/ticket", {})
+    check(ticket_empty["topicList"] == [], "a ticket naming no topic")
+
+    step("notify: channels")
+    channel_a1 = env.channel_open(ticket_a1["ticket"])
+    channel_a2 = env.channel_open(ticket_a2["ticket"])
+    channel_b = env.channel_open(ticket_b["ticket"])
+    check(None not in (channel_a1, channel_a2, channel_b), "three channels open: two tabs of account a, one of account b, each on its space notify")
+    check(env.channel_open(ticket_a1["ticket"]) is None, "a ticket opens one channel: used again, the handshake is refused")
+    check(env.channel_open("0" * 32) is None and env.channel_open("not a ticket") is None, "a ticket nobody made, or of no form: refused")
+    channel_empty = env.channel_open(ticket_empty["ticket"])
+
+    try:
+        step("notify: the frames of the page")
+        answer = env.channel_send(channel_a1, {"action": "ping", "requestId": "r1"})
+        frame_check(answer, "ping")
+        check(answer["code"] == 0 and answer["data"]["kind"] == "answer" and answer["data"]["requestId"] == "r1" and answer["data"]["action"] == "ping",
+              "ping is answered with its requestId")
+        answer = env.channel_send(channel_a1, {"action": "dance", "requestId": "r2"})
+        frame_check(answer, "an unknown action")
+        check(answer["code"] == -3 and answer["data"]["requestId"] == "r2", f"an unknown action: -3 ({answer.get('message')})")
+        answer = env.channel_send(channel_empty, {"action": "subscribe", "requestId": "r3", "topicList": ["space/other"]})
+        frame_check(answer, "subscribe")
+        check(answer["code"] == 0 and answer["data"]["topicList"] == ["space/other"], "subscribe: the topics of the channel after it")
+        answer = env.channel_send(channel_empty, {"action": "subscribe", "topicList": [f"space/s{index}" for index in range(NOTIFY_TOPIC_MAX_TEST)]})
+        check(answer["code"] == -10, f"subscribe past notifyTopicMax: -10 ({answer.get('message')})")
+        answer = env.channel_send(channel_empty, {"action": "subscribe", "topicList": ["space/Bad Key"]})
+        check(answer["code"] == -1, "subscribe to a topic of no form: -1")
+        answer = env.channel_send(channel_empty, {"action": "unsubscribe", "topicList": ["space/other", "space/never"]})
+        check(answer["code"] == 0 and answer["data"]["topicList"] == [], "unsubscribe: none left (a topic it did not hear is no error)")
+        answer = env.channel_send(channel_empty, {"action": "subscribe", "requestId": "r4", "topicList": ["space/notify"]})
+        check(answer["code"] == 0 and answer["data"]["topicList"] == ["space/notify"], "subscribed to space/notify after it opened")
+
+        step("notify: a write tells every channel of its space, with its actor")
+        identity = {"space": "notify", "ownerRef": OWNER_REF, "ownerTypeId": OWNER_TYPE_ID, "partition": "real"}
+        partition = ok(env, "POST", "/partition/create", identity, header_dict=header_a1)["partition"]
+        place = {"space": "notify", "partitionId": partition["partitionId"]}
+        for channel, text in ((channel_a1, "the writing tab"), (channel_a2, "the other tab"), (channel_empty, "the channel subscribed later")):
+            notification_list = notification_list_of(env.channel_wait(channel, 1, 10))
+            check(len(notification_list) == 1, f"{text} is told: {len(notification_list)} notification")
+            one = notification_list[0]
+            check(one["topic"] == "space/notify" and one["event"] == "partitionCreated" and one["detail"]["partitionId"] == partition["partitionId"]
+                  and one["detail"]["revision"] == 0 and one["actor"] == {"userId": one["actor"]["userId"], "clientInstanceId": INSTANCE_A1},
+                  f"  partitionCreated, revision 0, the actor is the tab a1: {one}")
+        data = ok(env, "POST", "/item/create", dict(place, lang="md", text="one", record={"key": "one", "kind": "note"}), header_dict=header_a2)
+        item_id = data["item"]["itemId"]
+        for channel in (channel_a1, channel_a2):
+            frame_list = env.channel_wait(channel, 1, 10)
+            for frame in frame_list:
+                frame_check(frame, "a notification")
+            one = notification_list_of(frame_list)[0]
+            check(one["event"] == "partitionChanged" and one["detail"]["revision"] == data["revision"] and one["detail"]["itemIdList"] == [item_id]
+                  and one["detail"]["isItemIdListComplete"] is True and one["actor"]["clientInstanceId"] == INSTANCE_A2
+                  and one["detail"]["ownerRef"] == OWNER_REF and one["detail"]["partition"] == "real" and one["detail"]["isDeleted"] is False,
+                  f"item/create of the tab a2: partitionChanged, revision {data['revision']}, the item, the actor a2")
+        check(notification_list_of(env.channel_wait(channel_b, 1, 3)) == [], "account b, on a space of the same key of its own, is told nothing")
+        env.channel_wait(channel_empty, 1, 10)
+
+        step("notify: what tells nothing, what tells once")
+        ok(env, "POST", "/item/lock/set", dict(place, itemId=item_id, isLocked=False))
+        refused(env, -3, 404, "a refused write", "POST", "/item/update", dict(place, itemId="w4zzzzzzzzz", hashBase="x", text="y"))
+        check(notification_list_of(env.channel_wait(channel_a1, 1, 3)) == [], "a write that changed nothing and a refused one tell nothing")
+        ok(env, "POST", "/record/set", dict(place, key="one", name="One"))
+        one = notification_list_of(env.channel_wait(channel_a1, 1, 10))[0]
+        check(one["detail"]["itemIdList"] == [item_id] and one["actor"]["clientInstanceId"] == "",
+              "a record changed names its item; a request naming no client instance has the actor ''")
+        ok(env, "POST", "/partition/rename", dict(place, partition="renamed"))
+        one = notification_list_of(env.channel_wait(channel_a1, 1, 10))[0]
+        check(one["event"] == "partitionChanged" and one["detail"]["partition"] == "renamed" and one["detail"]["itemIdList"] == [], "a rename")
+        ok(env, "POST", "/partition/delete", place)
+        one = notification_list_of(env.channel_wait(channel_a1, 1, 10))[0]
+        check(one["detail"]["isDeleted"] is True, "a deletion mark")
+        ok(env, "POST", "/partition/delete", dict(place, isPurged=True))
+        event_list = [one["event"] for one in notification_list_of(env.channel_wait(channel_a1, 2, 10))]
+        check(event_list == ["partitionChanged", "partitionRemoved"], f"a purge: its mark, then the partition removed: {event_list}")
+        ok(env, "POST", "/space/delete", {"space": "notify"})
+        one = notification_list_of(env.channel_wait(channel_a1, 1, 10))[0]
+        check(one["event"] == "spaceRemoved" and one["detail"] == {"key": "notify"}, "the space removed")
+        for channel in (channel_a2, channel_empty):
+            env.channel_wait(channel, 6, 3)
+    finally:
+        for channel in (channel_a1, channel_a2, channel_b, channel_empty):
+            if channel is not None:
+                env.channel_close(channel)
+
