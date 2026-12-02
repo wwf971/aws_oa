@@ -9,6 +9,8 @@
 #   sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 #   from aws_utils import table_ensure, ...
 
+from pathlib import Path
+
 from aws_utils.config_util import (
     aws_client_make,
     config_gen_load,
@@ -47,11 +49,13 @@ from aws_utils.lambda_util import (
     lambda_function_ensure,
     lambda_invoke_permission_ensure,
     lambda_invoke_permission_remove,
+    lambda_permission_ensure,
     lambda_log_group_delete,
     lambda_role_delete,
     lambda_role_ensure,
     lambda_zip_build,
 )
+from aws_utils.lambda_dep_util import dep_dir_ensure
 from aws_utils.s3_util import (
     bucket_delete,
     bucket_ensure,
@@ -68,7 +72,12 @@ from aws_utils.cloudfront_util import (
     distribution_list_delete,
     distribution_managed_get,
     distribution_tag_ensure,
+    function_delete,
+    function_ensure,
+    function_test,
     invalidation_create,
+    key_value_store_delete,
+    key_value_store_ensure,
     oac_delete,
     oac_ensure,
     oac_find,
@@ -101,12 +110,23 @@ from aws_utils.time_text_util import (
 )
 from aws_utils.user_identity_util import (
     AUTH_SYSTEM_COGNITO,
+    AUTH_SYSTEM_GOOGLE,
+    COUNTER_SIGN_UP,
+    claims_is_federated,
+    counter_add,
+    counter_get,
+    identity_link,
+    identity_unlink,
     MFA_ACCESS_OK,
     MFA_ACCESS_SETUP_REQUIRED,
     MFA_ACCESS_SIGN_IN_REQUIRED,
     PATH_USER_IDENTITY_UTIL,
     STATUS_ACTIVE,
     STATUS_DISABLED,
+    allowance_name_read,
+    allowance_parse,
+    allowance_set,
+    allowance_value_read,
     auth_id_build,
     claims_auth_time_ms,
     mfa_access_get,
@@ -118,6 +138,54 @@ from aws_utils.user_identity_util import (
     user_id_find,
     user_resolve,
 )
+# the shared config of a deployment (/_doc_page_config): sections written by its ensure
+# script, read by every service while it runs. standalone, zipped into lambdas
+from aws_utils.shared_config_util import (
+    PATH_SHARED_CONFIG_UTIL,
+    SECTION_ACCESS,
+    SECTION_SIGN_UP,
+    SharedConfig,
+    section_delete,
+    shared_config_from_env,
+    section_history_list,
+    section_name_list,
+    section_reader_dynamo,
+    section_reader_static,
+    section_row_get,
+    section_write,
+)
+# the rules the shared config holds, pure: who a service serves, who may register.
+# standalone, zipped into lambdas
+from aws_utils.access_rule_util import (
+    ACCESS_CONFIG_ANY,
+    LEVEL_LIST,
+    LEVEL_SYSTEM,
+    LEVEL_USE,
+    PATH_ACCESS_RULE_UTIL,
+    access_decide,
+    access_from_config,
+    access_read,
+    access_role_all_list,
+    access_role_list,
+    access_section_read,
+)
+from aws_utils.signup_policy_util import (
+    PATH_SIGNUP_POLICY_UTIL,
+    signup_decide,
+    signup_policy_read,
+    signup_refusal_text,
+    signup_way_list,
+)
+# the frame of a service of react-doc's remote backend and its door in lambda.
+# both import the other standalone modules by their top level names, as a
+# lambda has them: only their paths are named here, for the zip of a backend
+PATH_REMOTE_SERVICE_UTIL = Path(__file__).resolve().parent / "remote_service_util.py"
+# the keys of a service (what a program asks some routes with, as an account): used by the frame
+PATH_REMOTE_KEY_UTIL = Path(__file__).resolve().parent / "remote_key_util.py"
+PATH_LAMBDA_DOOR_UTIL = Path(__file__).resolve().parent / "lambda_door_util.py"
+# how a script asks a route at the maintenance door of a deployed service, and a
+# service of the backend one of another service (the door between subsystems)
+from aws_utils.lambda_door_util import maintain_invoke, peer_invoke
 from aws_utils.script_util import (
     TestFail,
     check,

@@ -18,7 +18,7 @@
 # in it.
 #
 # moved here from /_0_auth_cognito/test.py when a second sub-project
-# (/_6_remote_code/check_deploy.py) needed them.
+# (/_doc_page_code/check_deploy.py) needed them.
 
 import base64
 import hashlib

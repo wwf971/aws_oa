@@ -3,12 +3,14 @@
 __pycache__/
 *.pyc
 node_modules/
-# what a script generates (a doc page made from a deployment: _1_asset_service/generated/): never kept
+# what a script generates (a doc page made from a deployment: _doc_page_asset/generated/): never kept
 generated/
 
 dist/
 build/
 deploy*
+# the modules of the deployment service are named deploy_*.py: they are kept
+!/_doc_page_deploy/**/deploy_*.py
 
 config.0*
 *.0.jsonc
@@ -17,3 +19,4 @@ config_gen.json
 *ai-dev*
 # a console login kept beside the config: never tracked
 config/auth.txt
+temp*.md

@@ -14,6 +14,10 @@
 #   distribution_list_delete                  disable, wait until cloudfront has deployed that, delete
 #                                             (minutes: only for scripts)
 #   invalidation_create                       an invalidation of a few paths
+#   key_value_store_ensure / _delete          a key value store by name, waited for until ready
+#   function_ensure / function_delete         a cloudfront function by name: its code, the store it
+#                                             reads, published
+#   function_test                             one event run by the published function, at cloudfront
 
 import copy
 import time
@@ -275,3 +279,107 @@ def invalidation_create(cloudfront, distribution_id, path_list):
         },
     )
     print(f"cloudfront invalidation created: {', '.join(path_list)}")
+
+
+# ------------------------------------------- functions and key value stores
+#
+# a cloudfront function decides at the edge, at every request, before the
+# cache is asked; a key value store holds what it decides by, changed without
+# deploying anything. /_doc_page_deploy is the first user (its edge).
+
+FUNCTION_RUNTIME = "cloudfront-js-2.0"
+KEY_VALUE_STORE_WAIT_SEC = 300
+KEY_VALUE_STORE_POLL_SEC = 5
+
+
+def key_value_store_ensure(cloudfront, store_name, comment=""):
+    """the key value store of that name, created when missing and waited for
+    until cloudfront says it is ready. returns (id, arn)."""
+    try:
+        store = cloudfront.describe_key_value_store(Name=store_name)["KeyValueStore"]
+        print(f"key value store already exists: {store_name}")
+    except cloudfront.exceptions.EntityNotFound:
+        store = cloudfront.create_key_value_store(Name=store_name, Comment=comment)["KeyValueStore"]
+        print(f"key value store created: {store_name}")
+    time_end = time.time() + KEY_VALUE_STORE_WAIT_SEC
+    while store.get("Status") != "READY":
+        if time.time() > time_end:
+            raise RuntimeError(f"the key value store {store_name} is not ready after {KEY_VALUE_STORE_WAIT_SEC} sec ({store.get('Status')}): run again")
+        time.sleep(KEY_VALUE_STORE_POLL_SEC)
+        store = cloudfront.describe_key_value_store(Name=store_name)["KeyValueStore"]
+    return store["Id"], store["ARN"]
+
+
+def key_value_store_delete(cloudfront, store_name):
+    """the key value store of that name. cloudfront refuses while a function
+    still names it (CannotDeleteEntityWhileInUse)."""
+    try:
+        fetched = cloudfront.describe_key_value_store(Name=store_name)
+    except cloudfront.exceptions.EntityNotFound:
+        print(f"key value store does not exist: {store_name}")
+        return
+    cloudfront.delete_key_value_store(Name=store_name, IfMatch=fetched["ETag"])
+    print(f"key value store deleted: {store_name}")
+
+
+def function_ensure(cloudfront, function_name, code, comment="", store_arn=None):
+    """the cloudfront function of that name holds this code (bytes), with the
+    key value store it reads when one is given, and is published: what the
+    edges run is what was ensured. created when missing; updated and published
+    again only when its code or its store differs. returns its arn."""
+    config = {"Comment": comment, "Runtime": FUNCTION_RUNTIME}
+    if store_arn:
+        config["KeyValueStoreAssociations"] = {"Quantity": 1, "Items": [{"KeyValueStoreARN": store_arn}]}
+    try:
+        described = cloudfront.describe_function(Name=function_name, Stage="DEVELOPMENT")
+    except cloudfront.exceptions.NoSuchFunctionExists:
+        created = cloudfront.create_function(Name=function_name, FunctionConfig=config, FunctionCode=code)
+        cloudfront.publish_function(Name=function_name, IfMatch=created["ETag"])
+        print(f"cloudfront function created and published: {function_name}")
+        return created["FunctionSummary"]["FunctionMetadata"]["FunctionARN"]
+    summary = described["FunctionSummary"]
+    store_arn_list = [one["KeyValueStoreARN"] for one in (summary["FunctionConfig"].get("KeyValueStoreAssociations") or {}).get("Items") or []]
+    code_existing = cloudfront.get_function(Name=function_name, Stage="DEVELOPMENT")["FunctionCode"].read()
+    etag = described["ETag"]
+    is_changed = code_existing != code or store_arn_list != ([store_arn] if store_arn else []) or summary["FunctionConfig"].get("Runtime") != FUNCTION_RUNTIME
+    if is_changed:
+        etag = cloudfront.update_function(Name=function_name, IfMatch=etag, FunctionConfig=config, FunctionCode=code)["ETag"]
+    is_live = True
+    try:
+        is_live = cloudfront.get_function(Name=function_name, Stage="LIVE")["FunctionCode"].read() == code
+    except cloudfront.exceptions.NoSuchFunctionExists:
+        is_live = False
+    if is_changed or not is_live:
+        cloudfront.publish_function(Name=function_name, IfMatch=etag)
+        print(f"cloudfront function already exists: {function_name}\n  updated and published")
+    else:
+        print(f"cloudfront function already exists: {function_name}\n  code ok, published")
+    return summary["FunctionMetadata"]["FunctionARN"]
+
+
+def function_delete(cloudfront, function_name):
+    """the cloudfront function of that name. cloudfront refuses while a
+    distribution still runs it (FunctionInUse)."""
+    try:
+        described = cloudfront.describe_function(Name=function_name, Stage="DEVELOPMENT")
+    except cloudfront.exceptions.NoSuchFunctionExists:
+        print(f"cloudfront function does not exist: {function_name}")
+        return
+    cloudfront.delete_function(Name=function_name, IfMatch=described["ETag"])
+    print(f"cloudfront function deleted: {function_name}")
+
+
+def function_test(cloudfront, function_name, event):
+    """one event given to the published function, run by cloudfront itself
+    (its runtime is not the one of node: what a local run accepts it may
+    refuse). returns the output of the function, parsed; raises with what
+    cloudfront says when the function could not run."""
+    import json
+
+    described = cloudfront.describe_function(Name=function_name, Stage="LIVE")
+    result = cloudfront.test_function(
+        Name=function_name, IfMatch=described["ETag"], Stage="LIVE", EventObject=json.dumps(event).encode("utf-8"),
+    )["TestResult"]
+    if result.get("FunctionErrorMessage"):
+        raise RuntimeError(f"the cloudfront function {function_name} does not run: {result['FunctionErrorMessage']}")
+    return json.loads(result.get("FunctionOutput") or "{}")

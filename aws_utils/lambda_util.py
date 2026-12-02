@@ -35,7 +35,7 @@ def lambda_zip_build(dir_backend, path_list_extra=None, dir_list_extra=None):
     dir_list_extra: folders whose content is zipped in at the top level, each
     file at its path below its folder: the packages a backend needs beyond the
     runtime, installed into a folder for the platform of lambda (a
-    sub-project doing so: /_6_remote_code/dep_build.py). what an installer
+    sub-project doing so: /_doc_page_code/dep_build.py). what an installer
     leaves beside the code (__pycache__, the records of pip) is left out.
     files are written in a fixed order with a fixed date, so the same content
     gives the same zip, and lambda_function_ensure sees that nothing changed."""
@@ -175,25 +175,23 @@ def lambda_async_retry_ensure(lambda_client, function_name, retry_attempt_max=0,
     print(f"  async invocation: {retry_attempt_max} retries, events kept {event_age_max_sec} sec")
 
 
-def lambda_invoke_permission_ensure(lambda_client, function_name, region, account_id, api_id, statement_id="apigateway-invoke"):
-    """api gateway (the api api_id) may invoke the function. statement_id
-    names the permission: a function behind two apis (an http api and the
-    websocket api of its notification channel) has one of each. a permission
-    of that id for another api (one made again) is replaced."""
-    source_arn = f"arn:aws:execute-api:{region}:{account_id}:{api_id}/*"
+def lambda_permission_ensure(lambda_client, function_name, statement_id, principal, source_arn, label):
+    """a service of aws (principal, e.g. apigateway.amazonaws.com) may invoke
+    the function, for one resource of it (source_arn). statement_id names the
+    permission. one of that id for another resource is replaced."""
 
     def add():
         lambda_client.add_permission(
             FunctionName=function_name,
             StatementId=statement_id,
             Action="lambda:InvokeFunction",
-            Principal="apigateway.amazonaws.com",
+            Principal=principal,
             SourceArn=source_arn,
         )
 
     try:
         add()
-        print(f"lambda invoke permission added for api gateway ({statement_id})")
+        print(f"lambda invoke permission added for {label} ({statement_id})")
         return
     except lambda_client.exceptions.ResourceConflictException:
         pass
@@ -210,7 +208,18 @@ def lambda_invoke_permission_ensure(lambda_client, function_name, region, accoun
             return
     lambda_client.remove_permission(FunctionName=function_name, StatementId=statement_id)
     add()
-    print(f"lambda invoke permission replaced: another api had it ({statement_id})")
+    print(f"lambda invoke permission replaced: it was for another resource ({statement_id})")
+
+
+def lambda_invoke_permission_ensure(lambda_client, function_name, region, account_id, api_id, statement_id="apigateway-invoke"):
+    """api gateway (the api api_id) may invoke the function. statement_id
+    names the permission: a function behind two apis (an http api and the
+    websocket api of its notification channel) has one of each. a permission
+    of that id for another api (one made again) is replaced."""
+    lambda_permission_ensure(
+        lambda_client, function_name, statement_id, "apigateway.amazonaws.com",
+        f"arn:aws:execute-api:{region}:{account_id}:{api_id}/*", "api gateway",
+    )
 
 
 def lambda_invoke_permission_remove(lambda_client, function_name, statement_id):

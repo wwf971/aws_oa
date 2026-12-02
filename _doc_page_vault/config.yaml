@@ -1,0 +1,130 @@
+# vault service config, example layer. authentic values go to config.0.yaml
+# (git-ignored). account-level config (aws credentials, region) lives in
+# /config/config.yaml + config.0.yaml.
+# cognito ids (user pool id, app client ids) and the user table name are not
+# configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
+# what the service is for: doc_page_vault_req.md; how it is built: doc_page_vault_impl.md.
+
+# unified name prefix of all aws resource instances of THIS service (table,
+# buckets, lambdas, roles, api, the site of its portal). resource names
+# terminate it with the '--' separator: {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. a bucket name is unique across ALL aws accounts and holds
+# lowercase letters, digits and hyphens only, so the prefix does too.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-doc-page-vault
+
+doc_page_vault:
+  access:
+    # who the service serves, when the deployment has no shared config: with
+    # one (/_doc_page_config, section access.serviceByName.vault) the rules
+    # there hold, and are changed there. an account is served when it
+    # satisfies ONE rule: it holds the role (a group of the user pool), and,
+    # where the rule says is_mfa_required, its session passed MFA (without an
+    # authenticator app -8 mfaSetupRequired, with a session of before -7
+    # mfaSignInRequired). without the role of any rule: -8 roleRequired
+    use:
+      # an account that keeps vaults, doc pages and workspaces of its own
+      - { role: doc-page-user }
+      # whoever runs the backend (the role of the code service): with MFA only
+      - { role: doc-page-manage, is_mfa_required: true }
+
+  vault:
+    # what the default vault of an account is called when it is made: every
+    # account has one from the first time it is served, and it is never
+    # removed (a person renames it)
+    default_name: My vault
+
+  # the limits answered by GET /status. they protect the bill of the aws
+  # account. sizes are in bytes
+  limit:
+    # how many vaults one account has, its default vault among them
+    vault_count_max: 10
+    # how many doc pages, workspaces and snapshots one vault has
+    doc_page_count_max: 200
+    workspace_count_max: 50
+    snapshot_count_max: 200
+    # how many doc pages one workspace mounts
+    mount_count_max: 50
+    # the files of one root (the folder of a doc page or of a workspace):
+    # how many, and their bytes together
+    root_file_count_max: 20000
+    root_size_max: 2147483648
+    # one file
+    file_size_max: 209715200
+    # what one file says inline, in a request (text, dataBase64) or an
+    # answer: a larger one travels as an upload, and is answered as a url
+    file_inline_max: 2097152
+    # the inline bytes of one answer of file/read: past it, the files that
+    # are left are answered as urls. a lambda answers 6 MB at most
+    read_inline_max: 3145728
+    # how many paths one file/read names
+    read_file_count_max: 200
+    # how many files one change list touches (a table writes 100 rows in a
+    # transaction: two for a file moved, and the row of the root)
+    change_file_count_max: 40
+    # one upload (the zip of an import is the largest)
+    upload_size_max: 2147483648
+    # how many asset items one answer of model/item/list lists
+    item_list_count_max: 2000
+    # how many templates one account holds, and how many versions a template
+    # keeps: the oldest go when a new one is frozen
+    template_count_max: 50
+    template_version_keep_max: 5
+    # how many instances of one template one account may hold when its
+    # template says nothing (use.instanceCountMax), and the most a template
+    # may say. an allowance of an account says its own number
+    template_instance_count_max_default: 1
+    template_instance_count_max: 1000
+    # how many accounts and roles the audience of a template lists
+    template_member_count_max: 200
+    # how many versions one doc page keeps: none is removed by itself (a deployment may name it), so a
+    # push past this is refused until an old one is removed
+    version_count_max: 500
+    # how many actions of one account are open (queued or running) at once
+    action_open_count_max: 4
+    # how many ended actions one account keeps, with their logs: the oldest
+    # are dropped when a new one is made
+    action_keep_max: 200
+
+  data:
+    # how long a signed url to read a file or download a zip is valid
+    url_expire_sec: 300
+    # how long a signed url to send an upload to is valid
+    upload_expire_sec: 3600
+    # after how many days what lies in the transfer bucket is removed (an
+    # upload nothing took in)
+    transfer_expire_day: 1
+
+  # request rate limit of the http api, enforced by api gateway before the
+  # lambda runs: requests per second on average, and how many at once
+  throttle:
+    rate_limit: 30
+    burst_limit: 60
+
+  lambda:
+    # the api function: answers a request within what api gateway waits (30 sec)
+    api:
+      runtime: python3.12
+      memory_mb: 1024
+      timeout_sec: 29
+    # the worker function: one action each (an import, a snapshot, a restore,
+    # a removal). timeout_sec is the longest an action may take (lambda allows
+    # 900); ephemeral_storage_mb is its work folder (/tmp), which holds the
+    # zip of a root
+    worker:
+      runtime: python3.12
+      memory_mb: 2048
+      timeout_sec: 900
+      ephemeral_storage_mb: 4096
+
+  # the portal: a doc page of react-doc made for the deployment
+  # (doc_page_vault_impl.md#the-portal)
+  frontend:
+    # the react-doc checkout that makes and builds the page, relative to this folder
+    react_doc_dir: ../../react-doc
+    # the site of the portal (ensure_frontend.py): the price class of its
+    # cloudfront distribution. every class includes north america + europe;
+    # PriceClass_200 is the cheapest one that adds asia (tokyo included).
+    # other values: PriceClass_100, PriceClass_All
+    price_class: PriceClass_200
