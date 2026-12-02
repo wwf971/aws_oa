@@ -3,7 +3,9 @@
 # the local test (test.py local) runs the whole service on them, so the
 # routes, the transactions and their conditions are exercised without aws.
 
+import base64
 import copy
+import hashlib
 import threading
 
 from storage_db import TRANSACT_ACTION_MAX, DbConflict
@@ -111,6 +113,12 @@ class MemoryBucket:
     def __init__(self):
         self.object_by_key = {}
         self.put_by_key = {}
+        # uploads in parts: { s3 upload id: { key, contentType, partByNumber: { n: { data, sha1 } } } },
+        # the parts signed: { (upload id, n): { size, sha1 } }, the tags: { key: text }
+        self.parted_by_id = {}
+        self.part_signed_by_key = {}
+        self.tag_by_key = {}
+        self.parted_count = 0
         self.lock = threading.Lock()
 
     def head(self, key):
@@ -150,6 +158,45 @@ class MemoryBucket:
     def url_get(self, key, expire_sec, content_type=None):
         return f"{URL_PREFIX}get/{key}"
 
+    # ------------------------------------------------------------ uploads in parts
+
+    def parted_create(self, key, content_type):
+        with self.lock:
+            self.parted_count += 1
+            upload_id = f"mpu{self.parted_count:04d}"
+            self.parted_by_id[upload_id] = {"key": key, "contentType": content_type, "partByNumber": {}}
+            return upload_id
+
+    def parted_url_part(self, key, upload_id_s3, part_number, size, sha1_base64, expire_sec):
+        with self.lock:
+            self.part_signed_by_key[(upload_id_s3, part_number)] = {"size": size, "sha1": sha1_base64}
+        return f"{URL_PREFIX}part/{upload_id_s3}/{part_number}"
+
+    def parted_part_list(self, key, upload_id_s3):
+        with self.lock:
+            upload = self.parted_by_id.get(upload_id_s3)
+            if upload is None:
+                return None
+            return [
+                {"partNumber": number, "size": len(one["data"]), "etag": f'"etag{number}"', "sha1": one["sha1"]}
+                for number, one in sorted(upload["partByNumber"].items())
+            ]
+
+    def parted_complete(self, key, upload_id_s3, part_list):
+        with self.lock:
+            upload = self.parted_by_id.pop(upload_id_s3)
+            data = b"".join(upload["partByNumber"][one["partNumber"]]["data"] for one in part_list)
+            self.object_by_key[key] = {"data": data, "contentType": upload["contentType"]}
+            self.tag_by_key[key] = "react-doc-storage=upload"
+
+    def parted_abort(self, key, upload_id_s3):
+        with self.lock:
+            self.parted_by_id.pop(upload_id_s3, None)
+
+    def tag_clear(self, key):
+        with self.lock:
+            self.tag_by_key.pop(key, None)
+
     def url_put(self, key, expire_sec, size, content_type):
         with self.lock:
             self.put_by_key[key] = {"size": size, "contentType": content_type}
@@ -159,7 +206,24 @@ class MemoryBucket:
 
     def url_put_send(self, url, header_map, data):
         """a PUT to a signed url -> http status: 403 for a body of another
-        size or type than the url was signed for, as s3 answers."""
+        size or type than the url was signed for, as s3 answers; a part: 403
+        for another size or another SHA-1 header than signed, 400 for a body
+        whose SHA-1 is not the one said (s3: BadDigest)."""
+        if url.startswith(f"{URL_PREFIX}part/"):
+            upload_id_s3, number = url[len(URL_PREFIX) + len("part/"):].split("/")
+            number = int(number)
+            signed = self.part_signed_by_key.get((upload_id_s3, number))
+            sha1_said = header_map.get("x-amz-checksum-sha1")
+            if signed is None or signed["size"] != len(data) or signed["sha1"] != sha1_said:
+                return 403
+            if base64.b64encode(hashlib.sha1(data).digest()).decode() != sha1_said:
+                return 400
+            with self.lock:
+                upload = self.parted_by_id.get(upload_id_s3)
+                if upload is None:
+                    return 404
+                upload["partByNumber"][number] = {"data": bytes(data), "sha1": sha1_said}
+            return 200
         key = url[len(URL_PREFIX) + len("put/"):]
         signed = self.put_by_key.get(key)
         if signed is None or signed["size"] != len(data) or signed["contentType"] != header_map.get("Content-Type"):

@@ -2,7 +2,7 @@
 # the door only: it turns the event of api gateway into a request of
 # storage_service.StorageService (every route of the storage contract,
 # @react-doc/package/aws-utils/doc/storage-contract.md) and its answer into
-# an http response. design: ../doc_storage_impl.md.
+# an http response. design: ../doc_page_storage_impl.md.
 #
 #   lambda_handler(event)
 #     -> method, path, query, json body, the claims of the token (the jwt
@@ -12,7 +12,7 @@
 #     -> the response: json, gzip when the caller takes it and the answer is long
 #
 # the same function is behind the websocket api of the notification channel,
-# when the deployment has one (../doc_storage_impl.md#notifications): an
+# when the deployment has one (../doc_page_storage_impl.md#notifications): an
 # event of it ($connect, $disconnect, a frame) goes to the channel
 # (aws_utils notify_channel_util.NotifyChannel.handle), not to a route.
 #
@@ -23,7 +23,7 @@
 # catch-all, and so does the making of the service itself (its imports, its
 # clients, its environment): the error shape of the lambda runtime never
 # leaves. the bodies that are not of this shape are the ones aws makes before
-# this code runs (../doc_storage_impl.md#what-aws-answers-itself).
+# this code runs (../doc_page_storage_impl.md#what-aws-answers-itself).
 #
 # cors is answered by api gateway (its cors configuration), not here.
 #

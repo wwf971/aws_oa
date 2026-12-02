@@ -58,6 +58,7 @@ import base64
 import contextlib
 import gzip
 import io
+import hashlib
 import json
 import sys
 import time
@@ -111,14 +112,17 @@ from test_flow import (
     OWNER_REF,
     OWNER_TYPE_ID,
     FlowEnv,
+    SPACE,
     envelope_problem_get,
     flow_notify,
     flow_run,
     flow_status,
+    flow_upload_parted,
     item_read,
     notification_list_of,
     ok,
     refused,
+    sha1_base64,
 )
 
 ITEM_LIST = ["local", "backend", "api"]
@@ -182,13 +186,15 @@ class FlowEnvLocal(FlowEnv):
     channel, its table and the channels in memory too (a channel is a
     connection id; what the service posts to it is kept by PosterMemory)."""
 
-    def __init__(self, is_notify=True):
+    def __init__(self, is_notify=True, upload_parted=None):
         from notify_channel_util import NotifyChannel, NotifyTableMemory, PosterMemory
         from storage_service import StorageService, notify_topic_resolve
         from test_memory import MemoryBucket, MemoryDb
 
         self.is_notify = is_notify
-        # what the clock of the channel is moved by (a ticket left to expire)
+        if upload_parted is not None:
+            self.upload_parted = upload_parted
+        # what the clock of the channel and of the service is moved by (a ticket, a session left to expire)
         self.clock_offset_ms = 0
         self.connection_count = 0
         self.notify_table = NotifyTableMemory()
@@ -216,6 +222,7 @@ class FlowEnvLocal(FlowEnv):
             "answerInlineMax": ANSWER_INLINE_MAX_TEST,
             "urlGetExpireSec": 300,
             "urlPutExpireSec": 900,
+            "uploadParted": dict(self.upload_parted),
         }
         self.service = StorageService(
             self.db, self.bucket, config,
@@ -223,6 +230,7 @@ class FlowEnvLocal(FlowEnv):
             user_get=lambda claims: user_by_sub[claims["sub"]],
             id_make=id_ms48_generate,
             id_random_make=id_generate,
+            time_ms_get=lambda: int(time.time() * 1000) + self.clock_offset_ms,
             notify=self.notify,
         )
 
@@ -267,6 +275,9 @@ class FlowEnvLocal(FlowEnv):
     def object_key_list(self):
         return sorted(self.bucket.object_by_key)
 
+    def object_tagged_list(self):
+        return sorted(key for key in self.bucket.tag_by_key if key in self.bucket.object_by_key)
+
     def row_count(self):
         return len(self.db.row_by_key)
 
@@ -282,11 +293,50 @@ def test_local():
     flow_local_id(env)
     flow_local_attempt(env)
     flow_local_notify(env)
+    flow_local_upload_parted(env)
     test_local_door()
-    step("local: a deployment without the notification channel")
-    env_plain = FlowEnvLocal(is_notify=False)
+    step("local: a deployment without the notification channel, nor uploads in parts")
+    env_plain = FlowEnvLocal(is_notify=False, upload_parted={"isEnabled": False})
     flow_status(env_plain)
     flow_notify(env_plain)
+    flow_upload_parted(env_plain, {"place": {"space": SPACE, "partitionId": "w4zzzzzzzzz"}})
+
+
+def flow_local_upload_parted(env):
+    """what takes days on aws: a session that expired is swept, its parts
+    removed; a partition removed takes its open uploads with it."""
+    identity = {"space": "parted", "ownerRef": OWNER_REF, "ownerTypeId": OWNER_TYPE_ID, "partition": "real"}
+    place = {"space": "parted", "partitionId": ok(env, "POST", "/partition/create", identity)["partition"]["partitionId"]}
+    step("local: uploads in parts: an expired session is swept")
+    begun = ok(env, "POST", "/data/upload/parted/begin", dict(place, size=3000))
+    target = ok(env, "POST", "/data/upload/parted/target", dict(place, uploadId=begun["uploadId"], partList=[{"partNumber": 1, "sha1": sha1_base64(b"\x01" * 2000)}]))
+    check(env.upload(target["partList"][0]["url"], target["partList"][0]["headerMap"], b"\x01" * 2000) == 200, "a part is sent")
+    env.clock_offset_ms = 3 * 86400000
+    try:
+        refused(env, -3, 404, "get of an expired session", "GET", "/data/upload/parted/get", dict(place, uploadId=begun["uploadId"]))
+        check(ok(env, "GET", "/data/upload/parted/list", {"space": "parted"})["uploadList"] == [], "list sweeps it")
+        check(env.bucket.parted_by_id == {}, "and its parts are gone")
+    finally:
+        env.clock_offset_ms = 0
+    step("local: uploads in parts: a complete one nobody named is swept with its object")
+    begun = ok(env, "POST", "/data/upload/parted/begin", dict(place, size=1500))
+    target = ok(env, "POST", "/data/upload/parted/target", dict(place, uploadId=begun["uploadId"], partList=[{"partNumber": 1, "sha1": sha1_base64(b"\x02" * 1500)}]))
+    env.upload(target["partList"][0]["url"], target["partList"][0]["headerMap"], b"\x02" * 1500)
+    ok(env, "POST", "/data/upload/parted/complete", dict(place, uploadId=begun["uploadId"], hash=hashlib.sha1(b"\x02" * 1500).hexdigest()))
+    check(len([key for key in env.object_key_list() if key.startswith("data/")]) == 1, "its object is there")
+    env.clock_offset_ms = 3 * 86400000
+    try:
+        refused(env, -3, 404, "a write naming an expired upload", "POST", "/item/create", dict(place, lang="", uploadId=begun["uploadId"]))
+        ok(env, "GET", "/data/upload/parted/list", {"space": "parted"})
+        check(not [key for key in env.object_key_list() if key.startswith("data/")], "list sweeps it, its object removed")
+    finally:
+        env.clock_offset_ms = 0
+    step("local: uploads in parts: a partition purged takes its open uploads")
+    ok(env, "POST", "/data/upload/parted/begin", dict(place, size=3000))
+    check(len(env.bucket.parted_by_id) == 1, "an upload is open")
+    check(ok(env, "POST", "/partition/delete", dict(place, isPurged=True)) == {}, "the partition is purged")
+    check(env.bucket.parted_by_id == {} and ok(env, "GET", "/data/upload/parted/list", {"space": "parted"})["uploadList"] == [], "its upload is aborted, its session gone")
+    check(ok(env, "POST", "/space/delete", {"space": "parted"}) == {}, "the space is deleted")
 
 
 def flow_local_notify(env):
@@ -582,6 +632,14 @@ class FlowEnvAws(FlowEnv):
             key_list.extend(one["Key"] for one in page.get("Contents", []))
         return sorted(key_list)
 
+    def object_tagged_list(self):
+        key_list = []
+        for key in self.object_key_list():
+            tag_list = self.s3.get_object_tagging(Bucket=self.names["bucket_data"], Key=key).get("TagSet", [])
+            if any(one["Key"] == "react-doc-storage" and one["Value"] == "upload" for one in tag_list):
+                key_list.append(key)
+        return key_list
+
     def row_count(self):
         count = 0
         for page in self.dynamodb.get_paginator("scan").paginate(
@@ -733,7 +791,7 @@ def test_backend(config):
     # the temp stack always has the notification channel, whatever the config
     # of the deployment says: the test is of the whole service
     config_notify = json.loads(json.dumps(config))
-    config_notify["doc_storage"]["notify"] = dict(config["doc_storage"].get("notify") or {}, enabled=True)
+    config_notify["doc_page_storage"]["notify"] = dict(config["doc_page_storage"].get("notify") or {}, enabled=True)
 
     try:
         step(f"backend: create temp architecture, prefix {prefix_temp}")
@@ -743,7 +801,8 @@ def test_backend(config):
         user_table_temp_ensure(dynamodb, names["table_user"])
         notify_table_ensure(dynamodb, names["table_notify"])
         data_bucket_ensure(
-            s3, names["bucket_data"], region, prefix_temp, config["doc_storage"]["data"]["upload_keep_day"]
+            s3, names["bucket_data"], region, prefix_temp, config["doc_page_storage"]["data"]["upload_keep_day"],
+            int(config["doc_page_storage"]["upload_parted"]["expire_day"]),
         )
         notify_api_id, notify_api_endpoint = websocket_api_ensure(apigw, names["websocket_api"])
         names["notify_url"], notify_endpoint = websocket_endpoint_build(notify_api_endpoint, NOTIFY_STAGE)
@@ -760,7 +819,7 @@ def test_backend(config):
             lambda_client, names, config, role_arn, service_config, notify_endpoint=notify_endpoint
         )
         lambda_client.get_waiter("function_active_v2").wait(FunctionName=names["lambda_function"])
-        notify_routes_ensure(apigw, notify_api_id, lambda_arn, region, config_notify["doc_storage"]["notify"]["throttle"])
+        notify_routes_ensure(apigw, notify_api_id, lambda_arn, region, config_notify["doc_page_storage"]["notify"]["throttle"])
         lambda_invoke_permission_ensure(
             lambda_client, names["lambda_function"], region, account_id, notify_api_id, PERMISSION_ID_NOTIFY
         )
@@ -770,6 +829,7 @@ def test_backend(config):
         time.sleep(IAM_PROPAGATE_SEC)
 
         env = FlowEnvAws(lambda_client, s3, dynamodb, names, claims_by_user)
+        env.upload_parted = service_config["uploadParted"]
         test_lambda_door(env)
         flow_run(env)
     finally:

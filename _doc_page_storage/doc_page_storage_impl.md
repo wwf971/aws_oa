@@ -1,4 +1,4 @@
-<!-- The implementation design of the storage service: what it is made of on AWS, how a request is authorized and kept inside its space, the table and its keys, the bucket, how a write is one transaction with one revision, how large data travels and where the bytes are kept, the notification channel (on or off by the config), the limits, the one response format and what AWS answers itself, the readings taken where the contract left a choice, the scripts, the costs, the IAM policy of the deploying user. The requirement is doc_storage_req.md, which points to the contract. -->
+<!-- The implementation design of the storage service: what it is made of on AWS, how a request is authorized and kept inside its space, the table and its keys, the bucket, how a write is one transaction with one revision, how large data travels and where the bytes are kept, the notification channel (on or off by the config), the limits, the one response format and what AWS answers itself, the readings taken where the contract left a choice, the scripts, the costs, the IAM policy of the deploying user. The requirement is doc_page_storage_req.md, which points to the contract. -->
 
 # Storage Service Implementation
 
@@ -25,7 +25,7 @@ user table    {prefix}--data   the bytes kept   tickets, channels, their topics
               bytes kept in rows ◄── the page PUTs and GETs large bytes here directly, by signed urls
 ```
 
-Nothing runs while nobody asks: every resource is billed per use ([Costs](#costs)). The notification channel ([Notifications](#notifications)) adds a websocket api and a table of its own, and only where `doc_storage.notify.enabled` says so.
+Nothing runs while nobody asks: every resource is billed per use ([Costs](#costs)). The notification channel ([Notifications](#notifications)) adds a websocket api and a table of its own, and only where `doc_page_storage.notify.enabled` says so.
 
 ## The concepts on AWS
 
@@ -101,6 +101,7 @@ One table, `{prefix}--data`, billed per request, PK `pk` and SK `sk` (both texts
 | `p#{spaceId}#{partitionId}` | `i#{itemId}` | an item | `itemJson` (the item, below), `size`, `recordKey` |
 | `p#{spaceId}#{partitionId}` | `r#{key}` | a record | `key`, `kind`, `itemId`, `name`, `pathList`, `order` |
 | `p#{spaceId}#{partitionId}` | `d#{dataId}` | the bytes of a version kept in the database | `data` (binary) |
+| `s#{spaceId}` | `m#{uploadId}` | an upload in parts, until a write names it ([Uploads in parts](#uploads-in-parts)) | `uploadIdS3`, `partitionId`, `dataId`, `size`, `contentType`, `partSize`, `partCount`, `metaJson`, `status` (`open`, `complete`), `hash`, `timeBegunMs`, `timeExpireMs` |
 
 ```text
 what is asked                          how it is read
@@ -108,6 +109,7 @@ the spaces of an account               query  pk u#{userId},              sk sta
 a space by its key                     get    u#{userId} / s#{key}
 the partitions of a space              query  pk s#{spaceId},             sk starts with p#
 the partition of an identity           get    s#{spaceId} / y#{partition}#{ownerRef}  ->  get the partition
+the uploads in parts of a space        query  pk s#{spaceId},             sk starts with m#
 the index of a partition               query  pk p#{spaceId}#{partitionId}, sk starts with i#   (items)
                                        query  the same pk,                  sk starts with r#   (records, then put in order)
 items by id, small bytes by id         batch get
@@ -124,13 +126,14 @@ items by id, small bytes by id         batch get
 One private bucket, `{prefix}--data` (every public access blocked, versioning off), reached by the lambda and, through signed urls, by the browser.
 
 ```text
-data/{spaceId}/{partitionId}/{dataId}        the bytes of one version kept in object storage
+data/{spaceId}/{partitionId}/{dataId}        the bytes of one version kept in object storage; also, tagged
+                                             react-doc-storage=upload, an upload in parts on its way to a version
 upload/{spaceId}/{partitionId}/{uploadId}    bytes on their way: PUT by the page, not yet named by a write
 temp/{spaceId}/{partitionId}/{dataId}        a copy of a version kept in a row, made to answer it as dataUrl
 ```
 
-- **CORS**: `GET`, `PUT`, `HEAD` from any origin, so a page reads and writes through the signed urls.
-- **Lifecycle**: objects under `upload/` and `temp/` are removed after `upload_keep_day` (1 day); an unfinished multipart upload after 1 day. So an upload nobody named costs nothing for long, and nothing has to run to clean up.
+- **CORS**: `GET`, `PUT`, `HEAD` from any origin and any header, so a page reads and writes through the signed urls, a part with the header of its SHA-1 (`x-amz-checksum-sha1`) too.
+- **Lifecycle**: objects under `upload/` and `temp/` are removed after `upload_keep_day` (1 day); an unfinished multipart upload, and an object still carrying the tag of an upload in parts, the day after its session expired (`upload_parted.expire_day` + 1). So an upload nobody named costs nothing for long, and nothing has to run to clean up.
 - **The name**: a bucket name may hold `--`, so the bucket follows the naming rule of the project. It may not hold `_`, which the time stamp of a test prefix has: the bucket of a test stack writes it as `-`, and every bucket is tagged `name-prefix` with its exact prefix.
 
 ## Writing: one transaction, one revision
@@ -186,6 +189,9 @@ writing: how the bytes come
                                      -> the page PUT the bytes there
                                      -> the write reads the object once, a chunk at a time: size, sha1, text or not
                                         (and keeps the bytes when they are at most dataInlineMax: they may go in a row)
+  uploadId of an upload in parts     the object is already data/…/{dataId}, its size and hash known (below):
+                                     the write reads nothing, removes its tag, and removes its session in its
+                                     transaction
 writing: where they are kept         item_logic.data_place_choose(storagePreference of the item, size)
   ''  (no preference)                a row up to dataRowAutoMax, else the bucket
   database                           a row up to dataInlineMax (what a row may keep), else the bucket
@@ -209,9 +215,36 @@ reading (item/get/list)
 - **The signed GET url** answers with the `contentType` of the item, so a page can hand it to an `<img>`.
 - **An answer with many versions** carries inline data up to `answer_inline_max` (4 MB, the config of the deployment; a lambda answer holds 6 MB), then answers the rest as `dataUrl`. A long answer is sent gzip to a caller that takes it.
 
+### Uploads in parts
+
+The api set `upload` of the contract (`@react-doc/package/aws-utils/doc/storage-contract.md#uploads-in-parts`), on when `upload_parted.enabled`: the bytes of one version sent as **parts**, each signed and checked on its own, so a page shows its progress, pauses, resumes after a reload, and sends again only a part that failed. The lambda never reads the bytes: an upload of `dataSizeMax` passes far within the 30 seconds API Gateway gives a request, which a write reading its upload a chunk at a time (above) would not for hundreds of MB.
+
+```text
+POST /data/upload/parted/begin     a dataId chosen, s3 CreateMultipartUpload straight to data/…/{dataId}
+                                   (ChecksumAlgorithm SHA1, tagged react-doc-storage=upload); the session row
+                                   s#{spaceId} / m#{uploadId}; the part size held within part_size_min..max and
+                                   made larger when the parts would pass part_count_max
+POST /data/upload/parted/target    a signed UploadPart url per part: its exact size and the SHA-1 the page said
+                                   (base64) are signed, so s3 refuses another body or another digest
+GET  /data/upload/parted/get       s3 ListParts: the parts held with their SHA-1s, what a page resuming does not
+                                   send again (a part of its file that has another SHA-1 now it sends again)
+POST /data/upload/parted/complete  { hash }: ListParts: every part 1..partCount, each of its size, else -1 naming
+                                   the missing ones; s3 CompleteMultipartUpload; the session complete with the
+                                   hash the page said
+a write naming its uploadId        the session read: complete, not expired, of that partition; the tag removed;
+                                   the version names its dataId (no copy); the session row deleted IN the
+                                   transaction, on the condition it is still complete: two writes naming it,
+                                   one is applied, the other is -3
+POST /data/upload/parted/abort     s3 AbortMultipartUpload, or the complete object deleted; the row deleted
+```
+
+- **The hash of a version sent in parts** is the SHA-1 of its bytes, as every version's, so the same bytes sent whole or in parts have one hash (a partition moved to another point is checked by its hashes). The page says it at `complete`, having read every part in order: the lambda cannot read the bytes in its time, and s3 has no SHA-1 of a whole object sent in parts (its checksums of a whole object are CRCs). What the service checks is every part, against the SHA-1 the page signed it with; the whole hash is the page's word, about bytes of its own space. Such a version is bytes (`isText: false`) and kept in object storage, whatever the item prefers: its bytes are an object already.
+- **Expiry without anything running.** A session lasts `expire_day` (2 days): after it, the service refuses it (`-3`) and removes it with its parts or its object when its space is asked about its uploads (`begin`, `list`), when its partition is purged and when its space is removed. What nobody asks about is removed by the rules of the bucket the day after (an unfinished multipart upload aborted, a tagged object expired).
+- **A failure in between** leaves nothing named wrongly: the tag goes before the transaction; a write refused after it leaves the session complete and its object untagged, which the next naming or the sweep at its expiry takes.
+
 ## Notifications
 
-The channel of the notification contract (`@react-doc/package/aws-utils/doc/notify-contract.md`) with the topics and events of the storage contract (`storage-contract.md#notifications`). **It is a choice of the deployment**: `doc_storage.notify.enabled` of the config. Off, nothing of it is made (`ensure_architect.py` removes what an earlier run made), the lambda is given no channel, `/status` does not list `notify`, and `POST /notify/ticket` is `-3`; the service works as before. On:
+The channel of the notification contract (`@react-doc/package/aws-utils/doc/notify-contract.md`) with the topics and events of the storage contract (`storage-contract.md#notifications`). **It is a choice of the deployment**: `doc_page_storage.notify.enabled` of the config. Off, nothing of it is made (`ensure_architect.py` removes what an earlier run made), the lambda is given no channel, `/status` does not list `notify`, and `POST /notify/ticket` is `-3`; the service works as before. On:
 
 ```text
 POST /notify/ticket { space }      an http route like every other (the token, the group, the account, MFA)
@@ -244,7 +277,7 @@ the page closes, or api gateway does (idle 10 min, 2 h at most)
 
 ## Limits
 
-The limits are config of the deployment (`config.yaml`, `doc_storage.limit`), handed to the lambda in its environment and answered by `/status` and `/account`.
+The limits are config of the deployment (`config.yaml`, `doc_page_storage.limit`), handed to the lambda in its environment and answered by `/status` and `/account`.
 
 | `limit` | default | what passes it |
 | --- | --- | --- |
@@ -256,6 +289,8 @@ The limits are config of the deployment (`config.yaml`, `doc_storage.limit`), ha
 | `spaceSizeMax` | 1 GB | a write that makes the bytes of every version in the space pass it: `-10` (also refused early by `upload/begin`) |
 | `itemMetaSizeMax` | 350 KB (at most 380 KB) | a write that makes the metadata of one item pass it: `-10`. Taken up by the contract after the service had it: [Readings of the contract](#readings-of-the-contract) |
 | `notifyTopicMax` | 20 (`notify.topic_max`; answered only with the channel on) | a ticket or a subscription giving one channel more topics: `-10` |
+
+Uploads in parts answer their bounds in `/status` as `upload` (`upload_parted` of the config): `partSizeMin` 5 MB (what s3 takes for a part that is not the last), `partSizeDefault` 8 MB, `partSizeMax` 64 MB, `partCountMax` 10000, `expireDay` 2. An upload in parts is a version like any other: `dataSizeMax` and `spaceSizeMax` hold for it (`parted/begin` refuses early, the write naming it again).
 
 Beside them: the request rate of the api (`throttle`: 20 a second, 40 at once; api gateway answers `429`), and `-10` with `data.limit: "answerSizeMax"` for an answer the lambda could not send (over 5.8 MB after gzip; in practice the index of a partition with a very long history).
 
@@ -355,11 +390,17 @@ ensure_architect.py --delete all    removes all of it (typed confirm-YYYYMMDD); 
 check_deploy.py                     the deployed stack, read only: what it answers over https (status, cors,
                                     401, a websocket handshake without a ticket refused), and every resource held
                                     against what the ensure script would make (the channel too, or its absence)
+check_deploy.py upload              writes, and removes what it made: an upload in parts start to end on the
+                                    deployed lambda and bucket, as a throwaway account (_0_auth_cognito/test_user.py)
+                                    in a space of its own: parts of the deployment's size PUT over https with their
+                                    SHA-1, resumed, completed, named, read back, given up; the cors preflight of a
+                                    part. the space purged and the account removed after
 test_item_logic.py                  the rules of an item: pure, no aws, under a second
 test.py local                       the contract flow on in-memory stand-ins, the writes of several transactions,
                                     a write tried again after its item changed its storagePreference; the channel
                                     on stand-ins (a request of many writes told once, a ticket expiring, a channel
-                                    gone), and a service without the channel
+                                    gone); uploads in parts expiring and swept, purged with their partition; and a
+                                    service without the channel nor uploads in parts
 test.py                             (backend) a temp stack on aws from zero, always with the channel -> the
                                     contract flow through the temp lambda, the signed urls over https, real
                                     websockets on the channel (python package websockets) -> removal
@@ -378,7 +419,7 @@ There is no fixed fee: an idle deployment costs the bytes it stores.
 | what | billed by | what makes it grow |
 | --- | --- | --- |
 | API Gateway http api | request | every request, the refused ones too |
-| Lambda | request and running time (512 MB; a request runs about 10 to 60 ms) | every request that passes the authorizer; a write that names an upload reads it once, for its hash |
+| Lambda | request and running time (512 MB; a request runs about 10 to 60 ms) | every request that passes the authorizer; a write that names an upload reads it once, for its hash (an upload in parts is never read: its hash comes from its parts) |
 | DynamoDB, on demand | read and write units, bytes stored | a write is one transaction (twice the write units of its rows): the partition, the space, the item, and the bytes when they are kept in a row, so it costs with the size of the item's metadata and of the data, a unit per KB. Reading the index of a partition costs with the metadata of all its items |
 | S3 | bytes stored, requests, bytes sent out to the internet | versions kept in object storage (large ones, and small ones of an item that prefers it or that pass `dataRowAutoMax`): a put or a copy when written, a get by the lambda to answer a small one inline; a page downloading large ones is the one cost that grows with use without passing the lambda |
 | CloudWatch Logs | bytes written and stored | three short lines per request. The log group keeps them without an end |
@@ -415,7 +456,7 @@ What the scripts of this sub-project call, beside the account-level statements o
         "s3:GetBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock", "s3:GetBucketVersioning", "s3:PutBucketVersioning",
         "s3:GetBucketCORS", "s3:PutBucketCORS", "s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration",
         "s3:GetBucketTagging", "s3:PutBucketTagging",
-        "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:AbortMultipartUpload"
+        "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:AbortMultipartUpload", "s3:GetObjectTagging"
       ],
       "Resource": ["arn:aws:s3:::<prefix>*", "arn:aws:s3:::<prefix>*/*"]
     },
@@ -464,19 +505,19 @@ What the scripts of this sub-project call, beside the account-level statements o
 Why each block exists:
 
 - **DocStorageTable**: the data table and the notify table (its time to live), and for the test its temp tables: `Scan` counts the rows a purge left (none), the item actions make the account that is turned off in the temp user table.
-- **DocStorageBucket**: the bucket with its rules; the delete actions empty it before `--delete all` and after a test.
+- **DocStorageBucket**: the bucket with its rules; the delete actions empty it before `--delete all` and after a test; `GetObjectTagging` is how `check_deploy.py upload` sees that an object of an upload in parts loses its tag when a write names it.
 - **DocStorageRole**, **DocStorageLambda**, **DocStorageHttpApi**: the role (passed to the lambda), the lambda (invoked by the test; `RemovePermission` when the channel is turned off or its api made again), the http api and the websocket api (both are `/apis`). The `Get…` and `List…` actions are what `check_deploy.py` reads.
 - **DocStorageLogGroup**: a lambda leaves its log group behind when it is deleted. Without this statement `test.py` and `--delete all` report the log group as left behind and go on; `test.py --clean` removes the ones left once it is attached.
 - **DocStorageResidueDiscovery**: `test.py --clean` finds buckets and log groups by name.
 
-The lambda itself runs as its own role, which `ensure_architect.py` writes (`role_policy_build`): its logs, `GetItem` / `Query` / `PutItem` on the user table, the rows of the data table, the objects of the data bucket; with the channel on, the rows of the notify table and `execute-api:ManageConnections` on the websocket api (posting to a channel).
+The lambda itself runs as its own role, which `ensure_architect.py` writes (`role_policy_build`): its logs, `GetItem` / `Query` / `PutItem` on the user table, the rows of the data table, the objects of the data bucket (get, put, delete; for uploads in parts `AbortMultipartUpload`, `ListMultipartUploadParts` and the tagging of an object: put, delete, get. `s3:PutObject` covers creating a multipart upload, its parts and completing it); with the channel on, the rows of the notify table and `execute-api:ManageConnections` on the websocket api (posting to a channel).
 
 ## Files
 
 ```text
-_5_doc_storage/
-├── doc_storage_req.md       the requirement: the contract, and what this repository asks on top
-├── doc_storage_impl.md      this document
+_doc_page_storage/
+├── doc_page_storage_req.md       the requirement: the contract, and what this repository asks on top
+├── doc_page_storage_impl.md      this document
 ├── config.yaml              example config: the prefix, the group, the limits, the channel (off), the lambda
 ├── config.0.yaml            authentic config (not in git)
 ├── config_gen.py            config loading, the resource names, the config handed to the lambda

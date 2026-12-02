@@ -4,7 +4,7 @@
 # in-memory table in the local test (../test_memory.py has the same calls).
 #
 # one table, PK pk + SK sk, both texts; what the rows are is in
-# ../doc_storage_impl.md#the-table.
+# ../doc_page_storage_impl.md#the-table.
 #
 # a row is a plain dict: texts, whole numbers, booleans, bytes, lists of texts.
 #

@@ -3,10 +3,15 @@
 # through these few calls only, so the same service runs against an in-memory
 # bucket in the local test (../test_memory.py has the same calls).
 #
-# what the keys are is in ../doc_storage_impl.md#the-bucket.
+# what the keys are is in ../doc_page_storage_impl.md#the-bucket.
 
 CHUNK_SIZE = 1024 * 1024
 DELETE_MAX = 1000
+# the tag an object sent in parts carries until a write names it: a rule of the
+# bucket removes the objects still tagged after a while (nobody named them)
+UPLOAD_TAG_KEY = "react-doc-storage"
+UPLOAD_TAG_VALUE = "upload"
+PART_LIST_PAGE_MAX = 1000
 
 
 class Bucket:
@@ -99,3 +104,72 @@ class Bucket:
             Params={"Bucket": self.bucket_name, "Key": key, "ContentLength": size, "ContentType": content_type},
             ExpiresIn=expire_sec,
         )
+
+    # ------------------------------------------------------------ uploads in parts
+    #
+    # an s3 multipart upload straight to the key the version will name
+    # (../doc_page_storage_impl.md#uploads-in-parts): every part signed for its
+    # size and its SHA-1, which s3 checks; the object, once complete, carries
+    # the tag UPLOAD_TAG_* until a write names it.
+
+    def parted_create(self, key, content_type):
+        """a multipart upload of one object -> the upload id of s3."""
+        return self.client.create_multipart_upload(
+            Bucket=self.bucket_name, Key=key, ContentType=content_type, ChecksumAlgorithm="SHA1",
+            Tagging=f"{UPLOAD_TAG_KEY}={UPLOAD_TAG_VALUE}",
+        )["UploadId"]
+
+    def parted_url_part(self, key, upload_id_s3, part_number, size, sha1_base64, expire_sec):
+        """a signed url to PUT one part to: a body of exactly that size, sent
+        with the header x-amz-checksum-sha1 of that value (s3 refuses another)."""
+        return self.client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": self.bucket_name, "Key": key, "UploadId": upload_id_s3, "PartNumber": part_number,
+                "ContentLength": size, "ChecksumSHA1": sha1_base64,
+            },
+            ExpiresIn=expire_sec,
+        )
+
+    def parted_part_list(self, key, upload_id_s3):
+        """the parts s3 holds of an upload: [{ partNumber, size, etag, sha1 }];
+        None when s3 has no such upload (completed, aborted, expired)."""
+        part_list = []
+        marker = 0
+        while True:
+            try:
+                page = self.client.list_parts(
+                    Bucket=self.bucket_name, Key=key, UploadId=upload_id_s3, MaxParts=PART_LIST_PAGE_MAX, PartNumberMarker=marker,
+                )
+            except self.client.exceptions.ClientError as error:
+                if error.response.get("Error", {}).get("Code") in ("NoSuchUpload", "404"):
+                    return None
+                raise
+            for one in page.get("Parts", []):
+                part_list.append({
+                    "partNumber": one["PartNumber"], "size": one["Size"], "etag": one["ETag"], "sha1": one.get("ChecksumSHA1", ""),
+                })
+            if not page.get("IsTruncated"):
+                return part_list
+            marker = page["NextPartNumberMarker"]
+
+    def parted_complete(self, key, upload_id_s3, part_list):
+        """the parts made one object (part_list: what parted_part_list answered)."""
+        self.client.complete_multipart_upload(
+            Bucket=self.bucket_name, Key=key, UploadId=upload_id_s3,
+            MultipartUpload={"Parts": [
+                {"PartNumber": one["partNumber"], "ETag": one["etag"], "ChecksumSHA1": one["sha1"]} for one in part_list
+            ]},
+        )
+
+    def parted_abort(self, key, upload_id_s3):
+        """the parts sent so far removed; nothing when s3 has no such upload."""
+        try:
+            self.client.abort_multipart_upload(Bucket=self.bucket_name, Key=key, UploadId=upload_id_s3)
+        except self.client.exceptions.ClientError as error:
+            if error.response.get("Error", {}).get("Code") not in ("NoSuchUpload", "404"):
+                raise
+
+    def tag_clear(self, key):
+        """the tags of an object removed (an object sent in parts, named now)."""
+        self.client.delete_object_tagging(Bucket=self.bucket_name, Key=key)

@@ -1,9 +1,11 @@
 # the check of the DEPLOYED storage service (ensure_architect.py must have
-# been run). it only reads: nothing on aws is made or changed by it.
+# been run). its default parts only read: nothing on aws is made or changed by
+# them. the part upload writes, as a throwaway account, and removes what it made.
 #
-#   python3 check_deploy.py            both parts
+#   python3 check_deploy.py            https and resource
 #   python3 check_deploy.py https      what the api answers over https
 #   python3 check_deploy.py resource   that the stack is the one ensure_architect.py makes
+#   python3 check_deploy.py upload     an upload in parts, start to end, on the deployed lambda and s3
 #
 #   https      as a page reaches the service, from another origin:
 #                GET {endpoint}/status     200 without a token, the response format
@@ -16,7 +18,7 @@
 #                no token, a bad token     http 401, with the cors header
 #                what aws answers itself   the bodies that are not in the response format,
 #                                          because api gateway answers before the lambda runs
-#                                          (doc_storage_impl.md#what-aws-answers-itself)
+#                                          (doc_page_storage_impl.md#what-aws-answers-itself)
 #   resource   every resource, read back and held against what ensure_architect.py
 #              would make now from the config (describe / get calls only): the table, the
 #              bucket, the role with its trust and its policy, the lambda with its code and
@@ -26,6 +28,16 @@
 #              the config turns it off).
 #              a difference means the stack was changed outside the scripts, or the config
 #              or the code changed since the last ensure: run ensure_architect.py.
+#
+#   upload     (asked by name only) uploads in parts (doc_page_storage_impl.md#uploads-in-parts)
+#              on the deployed lambda and bucket: a throwaway account of the user pool
+#              (_0_auth_cognito/test_user.py, in the group of the service), a space of its
+#              own; the contract flow of uploads in parts (test_flow.flow_upload_parted:
+#              begin, parts signed and PUT over https with their SHA-1, resumed, completed,
+#              named by one write, read back, given up) with the part sizes and limits of
+#              the deployment; the cors preflight of a browser PUTting a part with its
+#              SHA-1 header. the space is purged and the account removed after, whatever
+#              happened. the lambda is invoked as api gateway would after it checked a token.
 #
 # exit code: 0 all checks passed, 1 a check failed, 2 an aws call of the
 # check was denied to the deploying iam user (listed, with the iam policy).
@@ -78,6 +90,7 @@ from ensure_architect import (
 )
 
 PART_LIST = ["https", "resource"]
+PART_ALL_LIST = PART_LIST + ["upload"]
 ORIGIN = "http://localhost:5173"
 ENVELOPE_KEY_SET = {"code", "message", "data"}
 
@@ -93,9 +106,9 @@ def http_request(url, header_dict=None, method="GET", data=None):
 
 
 def deploy_gen_load():
-    config_gen = config_gen_load().get("doc_storage")
+    config_gen = config_gen_load().get("doc_page_storage")
     if config_gen is None or not config_gen.get("api_endpoint"):
-        raise SystemExit("doc_storage.api_endpoint not found in config_gen.yaml: run ensure_architect.py first")
+        raise SystemExit("doc_page_storage.api_endpoint not found in config_gen.yaml: run ensure_architect.py first")
     return config_gen
 
 
@@ -125,7 +138,7 @@ def check_https():
           f"it names the user pool and every app client of _0_auth_cognito: {data['auth']['clientIdList']}")
     limit = dict(service_config_build(config, cognito_gen)["limit"])
     if is_notify:
-        limit["notifyTopicMax"] = int(config["doc_storage"]["notify"]["topic_max"])
+        limit["notifyTopicMax"] = int(config["doc_page_storage"]["notify"]["topic_max"])
     check(data["limit"] == limit, f"its limits are the config of the deployment: {data['limit']}")
 
     step("https: the cors preflight")
@@ -182,7 +195,7 @@ def check_resource():
     cognito_gen = cognito_gen_load()
     names["table_user"] = cognito_gen["user_table"]["table_name"]
     region = config["aws"]["region_name"]
-    service = config["doc_storage"]
+    service = config["doc_page_storage"]
     account_id = aws_client_make(config, "sts").get_caller_identity()["Account"]
     deploy_gen = deploy_gen_load()
 
@@ -267,11 +280,16 @@ def check_bucket(s3, names, name_prefix, service):
     rule_list = s3.get_bucket_lifecycle_configuration(Bucket=bucket_name)["Rules"]
     rule_by_id = {rule["ID"]: rule for rule in rule_list}
     keep_day = service["data"]["upload_keep_day"]
-    check(sorted(rule_by_id) == ["abort-multipart", "expire-temp", "expire-upload"] and all(rule["Status"] == "Enabled" for rule in rule_list),
-          "its lifecycle has the three rules, enabled")
+    parted_day = int((service.get("upload_parted") or {}).get("expire_day", 1)) + 1
+    check(sorted(rule_by_id) == ["abort-multipart", "expire-temp", "expire-upload", "expire-upload-parted"] and all(rule["Status"] == "Enabled" for rule in rule_list),
+          "its lifecycle has the four rules, enabled")
     check(rule_by_id["expire-upload"]["Expiration"] == {"Days": keep_day} and rule_by_id["expire-upload"]["Filter"] == {"Prefix": "upload/"}
           and rule_by_id["expire-temp"]["Expiration"] == {"Days": keep_day} and rule_by_id["expire-temp"]["Filter"] == {"Prefix": "temp/"},
           f"upload/ and temp/ are removed after {keep_day} day(s)")
+    check(rule_by_id["abort-multipart"].get("AbortIncompleteMultipartUpload") == {"DaysAfterInitiation": parted_day}
+          and rule_by_id["expire-upload-parted"]["Expiration"] == {"Days": parted_day}
+          and rule_by_id["expire-upload-parted"]["Filter"] == {"Tag": {"Key": "react-doc-storage", "Value": "upload"}},
+          f"an upload in parts unfinished, or finished and named by nobody (tagged), is removed after {parted_day} day(s)")
     tag_dict = {tag["Key"]: tag["Value"] for tag in s3.get_bucket_tagging(Bucket=bucket_name)["TagSet"]}
     check(tag_dict.get("name-prefix") == name_prefix, f"it is tagged with its name prefix: {tag_dict}")
 
@@ -293,7 +311,7 @@ def check_role(iam, names, region, account_id):
 
 def check_lambda(lambda_client, names, config, service_config, region, account_id, deploy_gen):
     function = lambda_client.get_function(FunctionName=names["lambda_function"])["Configuration"]
-    lambda_config = config["doc_storage"]["lambda"]
+    lambda_config = config["doc_page_storage"]["lambda"]
     check(function["State"] == "Active" and function.get("LastUpdateStatus") == "Successful", "the lambda is active")
     check(function["Runtime"] == lambda_config["runtime"] and function["MemorySize"] == lambda_config["memory_mb"]
           and function["Timeout"] == lambda_config["timeout_sec"] and function["Handler"] == "lambda_function.lambda_handler",
@@ -339,19 +357,114 @@ def check_http_api(apigw, names, service, issuer, client_id_list, deploy_gen):
           f"the stage deploys by itself and limits the rate: {setting.get('ThrottlingRateLimit')} per sec, {setting.get('ThrottlingBurstLimit')} at once")
 
 
+# ---------------------------------------------------------------- part: upload
+
+
+def test_user_run(argument_list):
+    """_0_auth_cognito/test_user.py, run as its own program (its modules are
+    named as this sub-project's are) -> its output."""
+    import subprocess
+
+    done = subprocess.run(
+        [sys.executable, "test_user.py", *argument_list], cwd=str(DIR_SELF.parent / "_0_auth_cognito"),
+        capture_output=True, text=True, timeout=120,
+    )
+    if done.returncode != 0:
+        raise TestFail(f"test_user.py {' '.join(argument_list)} failed: {(done.stderr or done.stdout).strip()}")
+    return done.stdout
+
+
+def check_upload():
+    """uploads in parts on the deployed service, as a throwaway account."""
+    import time
+
+    from test import FlowEnvAws
+    from test_flow import flow_upload_parted, ok
+
+    config = config_load()
+    names = names_build(config)
+    region = config["aws"]["region_name"]
+    status = json.loads(http_request(f"{deploy_gen_load()['api_endpoint']}/status")[2])["data"]
+    if "upload" not in status["apiSetList"]:
+        raise TestFail("the deployment lists no api set upload: turn doc_page_storage.upload_parted on and run ensure_architect.py")
+    group_access = service_config_build(config, cognito_gen_load())["groupAccess"]
+    step(f"upload: a throwaway account of the user pool, in the group {group_access}")
+    output = test_user_run(["create", "--group", group_access])
+    username = next(line.split()[-1] for line in output.splitlines() if line.startswith("user name"))
+    cognito = aws_client_make(config, "cognito-idp")
+    user = cognito.admin_get_user(UserPoolId=cognito_gen_load()["cognito"]["user_pool_id"], Username=username)
+    sub = next(one["Value"] for one in user["UserAttributes"] if one["Name"] == "sub")
+    now_sec = int(time.time())
+    claims = {
+        "sub": sub, "username": username, "token_use": "access", "cognito:groups": f"[{group_access}]",
+        "auth_time": str(now_sec), "iat": str(now_sec), "exp": str(now_sec + 3600),
+    }
+    env = FlowEnvAws(
+        aws_client_make(config, "lambda"), aws_client_make(config, "s3"), aws_client_make(config, "dynamodb"), names, {"a": claims},
+    )
+    env.limit = {key: value for key, value in status["limit"].items() if key != "notifyTopicMax"}
+    env.upload_parted = dict(status["upload"], isEnabled=True)
+    time_begun = time.time()
+    # only what this check made is looked at for its tag: the bucket holds everybody's objects
+    env.object_key_list = lambda: sorted(
+        one["Key"] for page in env.s3.get_paginator("list_objects_v2").paginate(Bucket=names["bucket_data"], Prefix="data/")
+        for one in page.get("Contents", []) if one["LastModified"].timestamp() >= time_begun - 60
+    )
+    space = f"check-parted-{now_sec}"
+    try:
+        identity = {"space": space, "ownerRef": "frontend:w6checkparte", "ownerTypeId": "check.parted"}
+        partition = ok(env, "POST", "/partition/create", dict(identity, partition="real"))["partition"]
+        other = ok(env, "POST", "/partition/create", dict(identity, partition="other"))["partition"]
+        state = {
+            "place": {"space": space, "partitionId": partition["partitionId"]},
+            "placeOther": {"space": space, "partitionId": other["partitionId"]},
+            "revision": partition["revision"],
+        }
+        import test_flow
+        test_flow.SPACE = space
+        flow_upload_parted(env, state)
+
+        step("upload: a browser may PUT a part with its SHA-1 header (cors of the bucket)")
+        begun = ok(env, "POST", "/data/upload/parted/begin", dict(state["place"], size=10))
+        target = ok(env, "POST", "/data/upload/parted/target", dict(state["place"], uploadId=begun["uploadId"], partList=[{"partNumber": 1, "sha1": b64encode(hashlib.sha1(b"0123456789").digest()).decode()}]))
+        status_code, header, _body = http_request(target["partList"][0]["url"], {
+            "Origin": ORIGIN, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "x-amz-checksum-sha1",
+        }, method="OPTIONS")
+        check(status_code == 200 and header.get("access-control-allow-origin") in ("*", ORIGIN)
+              and "PUT" in header.get("access-control-allow-methods", "") and "x-amz-checksum-sha1" in header.get("access-control-allow-headers", "").lower(),
+              f"the preflight allows the PUT with x-amz-checksum-sha1: {status_code} {header.get('access-control-allow-headers')}")
+        ok(env, "POST", "/data/upload/parted/abort", dict(state["place"], uploadId=begun["uploadId"]))
+    finally:
+        step("upload: the space purged, the account removed")
+        try:
+            env.call("POST", "/space/delete", {"space": space, "isPurged": True})
+        except Exception as error:  # reported, the account goes anyway
+            print(f"  the space {space} was not removed: {error}")
+        # the rows the service keeps of the account (its usage) go with it
+        table_data = names["table_data"]
+        account = env.call("GET", "/account")[1].get("data") or {}
+        if account.get("userId"):
+            env.dynamodb.delete_item(TableName=table_data, Key={"pk": {"S": f"u#{account['userId']}"}, "sk": {"S": "account"}})
+        test_user_run(["remove", "--username", username])
+        print(f"  removed {username}")
+        _ = region
+
+
 def main():
-    parser = argparse.ArgumentParser(description="check the deployed storage service (read only)")
-    parser.add_argument("parts", nargs="*", help=f"what to check, defaults to all: {', '.join(PART_LIST)}")
+    parser = argparse.ArgumentParser(description="check the deployed storage service (https and resource read only; upload writes and removes)")
+    parser.add_argument("parts", nargs="*", help=f"what to check, defaults to {', '.join(PART_LIST)}; also: upload")
     args = parser.parse_args()
-    part_invalid_list = [part for part in args.parts if part not in PART_LIST]
+    part_invalid_list = [part for part in args.parts if part not in PART_ALL_LIST]
     if part_invalid_list:
-        parser.error(f"invalid part: {part_invalid_list[0]!r}; choose from {', '.join(PART_LIST)}")
+        parser.error(f"invalid part: {part_invalid_list[0]!r}; choose from {', '.join(PART_ALL_LIST)}")
     part_list = args.parts or PART_LIST
     try:
         if "https" in part_list:
             check_https()
         if "resource" in part_list:
             check_resource()
+        if "upload" in part_list:
+            check_upload()
     except TestFail as error:
         print(f"\nCHECK FAILED: {error}")
         denied_report()

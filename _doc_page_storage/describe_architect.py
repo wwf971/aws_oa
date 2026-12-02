@@ -5,7 +5,7 @@
 # (config_gen.names_build, with the prefix written {prefix}), the routes of the backend
 # (storage_service.ROUTE_DICT), the environment of the lambda and the policy of its role
 # (ensure_architect.py), the modules of backend/ and what imports what. the kinds of rows of the
-# table are those of doc_storage_impl.md#the-table, listed below.
+# table are those of doc_page_storage_impl.md#the-table, listed below.
 #
 # print the description:                 python3 describe_architect.py
 # write the group into a document block: python3 describe_architect.py --write-doc ../../react-doc/package/aws-utils/doc/storage-architecture.md --block storage-architecture
@@ -18,6 +18,8 @@ DIR_SELF = Path(__file__).resolve().parent
 DIR_BACKEND = DIR_SELF / "backend"
 sys.path.insert(0, str(DIR_SELF.parent))
 sys.path.insert(0, str(DIR_BACKEND))
+# the shared modules the lambda is zipped with, imported by their own names as in the lambda
+sys.path.insert(0, str(DIR_SELF.parent / "aws_utils"))
 
 from aws_utils import describe_main  # noqa: E402
 from config_gen import config_load, names_build  # noqa: E402
@@ -30,7 +32,7 @@ CLIENT_LIST = [
     {"id": "deploy-user", "title": "The deploy user", "text": "runs the ensure scripts", "tone": "violet"},
 ]
 
-# the kinds of rows of the one table (doc_storage_impl.md#the-table), and what a row names of another
+# the kinds of rows of the one table (doc_page_storage_impl.md#the-table), and what a row names of another
 TABLE_ROW_KIND_LIST = [
     {"id": "account", "name": "account", "pk": "u#{userId}", "sk": "account", "column": 0, "description": "the usage of an account",
      "attributes": [{"name": "spaceCount", "type": "N", "holds": "its spaces"}, {"name": "size", "type": "N", "holds": "its bytes"}]},
@@ -48,6 +50,11 @@ TABLE_ROW_KIND_LIST = [
      "attributes": [{"name": "itemJson", "type": "S", "holds": "the item: versions, events, revision"}, {"name": "recordKey", "type": "S", "holds": "its record"}, {"name": "size", "type": "N"}]},
     {"id": "record", "name": "record", "pk": "p#{spaceId}#{partitionId}", "sk": "r#{key}", "column": 2,
      "attributes": [{"name": "key", "type": "S"}, {"name": "kind", "type": "S"}, {"name": "itemId", "type": "S", "holds": "its item"}, {"name": "order", "type": "N", "holds": "its place in the list"}]},
+    {"id": "uploadParted", "name": "upload in parts", "pk": "s#{spaceId}", "sk": "m#{uploadId}", "column": 1,
+     "description": "the session of an upload in parts: removed by the one write naming it, or at its expiry",
+     "attributes": [{"name": "uploadIdS3", "type": "S", "holds": "the multipart upload of s3"}, {"name": "dataId", "type": "S", "holds": "the object it makes under data/"},
+                    {"name": "status", "type": "S", "holds": "open, complete"}, {"name": "hash", "type": "S", "holds": "the SHA-1 of the bytes, said by the page"},
+                    {"name": "timeExpireMs", "type": "N"}]},
     {"id": "bytes", "name": "bytes in a row", "pk": "p#{spaceId}#{partitionId}", "sk": "d#{dataId}", "column": 2,
      "description": "a blob kept in the database: as the storagePreference of the item wishes, up to dataRowAutoMax without one; the others are objects of the bucket",
      "attributes": [{"name": "data", "type": "B", "holds": "a version up to dataInlineMax"}]},
@@ -121,7 +128,7 @@ def module_part_list_build():
 
 def group_build():
     config = config_load()
-    service = config["doc_storage"]
+    service = config["doc_page_storage"]
     names = names_build({**config, "name_prefix": "{prefix}"})
     limit, data, throttle, lambda_config = service["limit"], service["data"], service["throttle"], service["lambda"]
     env_key_list = list(lambda_env_build({**names, "table_user": "{auth}-user"}, {}).keys())
@@ -129,6 +136,8 @@ def group_build():
     policy = role_policy_build({**names, "table_user": "{auth}-user"}, "{region}", "{account-id}")
     module_part_list, module_link_list = module_part_list_build()
     keep_day = data["upload_keep_day"]
+    parted = service.get("upload_parted") or {}
+    parted_day = int(parted.get("expire_day", 1)) + 1
     resource_list = [
         {"id": "api", "kind": "aws-http-api", "name": names["http_api"], "data": {
             "authorizer": "jwt: the user pool", "cors": f"any origin: {', '.join(CORS_CONFIG_API['AllowMethods'])}",
@@ -151,11 +160,11 @@ def group_build():
             "properties": [{"id": "data", "name": "data/", "value": "the bytes kept in object storage"}, {"id": "upload", "name": "upload/", "value": f"bytes on their way: {keep_day} day"},
                            {"id": "temp", "name": "temp/", "value": f"copies for dataUrl: {keep_day} day"}],
         }, "detail": {"partList": [
-            {"id": "data", "title": "data/{spaceId}/{partitionId}/{dataId}", "text": "the bytes of one version kept in object storage, named by a write. Kept", "tone": "green"},
+            {"id": "data", "title": "data/{spaceId}/{partitionId}/{dataId}", "text": "the bytes of one version kept in object storage, named by a write. Kept. An upload in parts is made here, tagged react-doc-storage=upload until a write names it", "tone": "green"},
             {"id": "upload", "title": "upload/{spaceId}/{partitionId}/{uploadId}", "text": "bytes on their way: PUT by the page, not yet named by a write", "tone": "amber"},
             {"id": "temp", "title": "temp/{spaceId}/{partitionId}/{dataId}", "text": "a copy of a version kept in a row, made to answer it as dataUrl", "tone": "amber"},
-            {"id": "lifecycle", "title": "Lifecycle", "tag": "upload_keep_day", "text": f"removes what is under upload/ and temp/ after {keep_day} day, and an unfinished multipart upload", "tone": "red"},
-        ], "linkList": [{"from": "lifecycle", "to": "upload", "label": "removed"}, {"from": "lifecycle", "to": "temp", "label": "removed"}]}},
+            {"id": "lifecycle", "title": "Lifecycle", "tag": "upload_keep_day", "text": f"removes what is under upload/ and temp/ after {keep_day} day; an unfinished multipart upload, and an object still tagged as an upload, after {parted_day} days", "tone": "red"},
+        ], "linkList": [{"from": "lifecycle", "to": "upload", "label": "removed"}, {"from": "lifecycle", "to": "temp", "label": "removed"}, {"from": "lifecycle", "to": "data", "label": "tagged: removed"}]}},
         {"id": "role", "kind": "aws-iam-role", "name": names["lambda_role"], "isEdge": True, "data": {
             "assumedBy": "lambda.amazonaws.com",
             "properties": [{"id": statement["Sid"].lower(), "name": statement["Sid"], "value": ", ".join(action.split(":")[1] for action in statement["Action"])} for statement in policy["Statement"]],
@@ -164,7 +173,7 @@ def group_build():
     ]
     step = lambda frm, to, label: {"from": frm, "to": to, "label": label}  # noqa: E731
     return {
-        "id": "storage", "label": "Storage service", "project": "_5_doc_storage", "tone": "teal", "icon": "cloud",
+        "id": "storage", "label": "Storage service", "project": "_doc_page_storage", "tone": "teal", "icon": "cloud",
         "description": "partitions of frontend objects, kept for the person signed in",
         "resourceList": resource_list,
         "relationList": [
@@ -191,6 +200,12 @@ def group_build():
                 step("page", "bucket", "PUT the bytes"), step("page", "api", "item/update, uploadId"), step("function", "bucket", "read once; kept in a row, or copied to data/"),
                 step("function", "table", "the transaction names it"),
             ]},
+            {"id": "uploadParted", "label": "Uploads in parts", "title": "Uploads in parts: straight to data/, the function never reads the bytes", "stepList": [
+                step("page", "api", "data/upload/parted/begin"), step("function", "bucket", "CreateMultipartUpload, SHA-1 checksums"), step("function", "table", "the session m#{uploadId}"),
+                step("page", "api", "parted/target, the SHA-1 of each part"), step("function", "bucket", "a PUT url per part, signed for its size and SHA-1"),
+                step("page", "bucket", "PUT the parts, a few at once"), step("page", "api", "parted/complete, the hash of the whole"), step("function", "bucket", "ListParts, CompleteMultipartUpload"),
+                step("page", "api", "item/create, uploadId"), step("function", "table", "the transaction names it and removes its session"),
+            ], "note": {"title": "Paused, resumed", "text": "parted/get says the parts held with their SHA-1s: a page resuming sends only what is missing. A session nobody names is removed at its expiry", "tone": "blue"}},
             {"id": "deploy", "label": "Deploy", "title": "ensure_architect.py: what it makes, in order", "stepList": [
                 step("deploy-user", "table", "the table"), step("deploy-user", "bucket", "cors, lifecycle, tag"), step("deploy-user", "role", "the role"),
                 step("deploy-user", "function", "waits for the role"), step("deploy-user", "api", "authorizer, routes, throttle"),

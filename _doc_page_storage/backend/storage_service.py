@@ -2,7 +2,7 @@
 # (@react-doc/package/aws-utils/doc/storage-contract.md), over a table and a
 # bucket it is handed (storage_db.Db, storage_s3.Bucket, or their in-memory
 # stand-ins in the local test). no boto3 here. the rules of an item are in
-# item_logic.py; the design is in ../doc_storage_impl.md.
+# item_logic.py; the design is in ../doc_page_storage_impl.md.
 #
 # START READING HERE: StorageService.request(), what one request goes through.
 #
@@ -35,9 +35,12 @@
 # and a version names its blob. new bytes are a new blob; the blob nothing
 # names any more is removed after the write (PartitionWrite.data_set, commit).
 # how bytes travel does not depend on where they are kept: small ones go
-# inline both ways, larger ones by an upload and a signed url.
+# inline both ways, larger ones by an upload and a signed url, or by an upload
+# in parts (the api set upload, when the deployment has it): s3 multipart
+# straight to the key the version will name, each part signed for its size and
+# its SHA-1, a session row keeping the upload until one write names it.
 #
-# notifications (doc_storage_impl.md#notifications), when the deployment has
+# notifications (doc_page_storage_impl.md#notifications), when the deployment has
 # the channel: every write records what it changed in the context of the
 # request (Context.change_add); once the route is done, whatever it answered,
 # request() tells the channels of each space changed, one notification per
@@ -71,6 +74,17 @@ SERVICE_NAME = "react-doc-storage"
 CONTRACT_VERSION = 1
 API_SET_LIST = ["item", "partition", "cache", "auth"]
 API_SET_NOTIFY = "notify"
+API_SET_UPLOAD = "upload"
+# an upload in parts (the api set upload): its status, and what a page may keep
+# with it (a file's name and size, to find it again when the page resumes)
+UPLOAD_PARTED_OPEN = "open"
+UPLOAD_PARTED_COMPLETE = "complete"
+UPLOAD_META_SIZE_MAX = 1024
+# the parts one request of /data/upload/parted/target signs
+UPLOAD_PART_TARGET_MAX = 100
+DAY_MS = 86400000
+SHA1_BASE64_REGEX = re.compile(r"^[A-Za-z0-9+/]{27}=$")
+SHA1_HEX_REGEX = re.compile(r"^[0-9a-f]{40}$")
 # the topic of a space, as a page names it: space/{key} of its account
 TOPIC_SPACE_PREFIX = "space/"
 # the items a notification names, at most
@@ -159,6 +173,12 @@ ROUTE_DICT = {
     ("POST", "/record/remove"): ("record_remove", SCOPE_ACCOUNT),
     ("POST", "/record/order/set"): ("record_order_set", SCOPE_ACCOUNT),
     ("POST", "/data/upload/begin"): ("data_upload_begin", SCOPE_ACCOUNT),
+    ("POST", "/data/upload/parted/begin"): ("data_upload_parted_begin", SCOPE_ACCOUNT),
+    ("POST", "/data/upload/parted/target"): ("data_upload_parted_target", SCOPE_ACCOUNT),
+    ("GET", "/data/upload/parted/get"): ("data_upload_parted_get", SCOPE_ACCOUNT),
+    ("POST", "/data/upload/parted/complete"): ("data_upload_parted_complete", SCOPE_ACCOUNT),
+    ("POST", "/data/upload/parted/abort"): ("data_upload_parted_abort", SCOPE_ACCOUNT),
+    ("GET", "/data/upload/parted/list"): ("data_upload_parted_list", SCOPE_ACCOUNT),
     ("POST", "/notify/ticket"): ("notify_ticket", SCOPE_ACCOUNT),
 }
 
@@ -177,7 +197,7 @@ class ApiError(Exception):
 
 # ------------------------------------------------------------------- row keys
 #
-# the table: ../doc_storage_impl.md#the-table
+# the table: ../doc_page_storage_impl.md#the-table
 
 
 def pk_user(user_id):
@@ -223,7 +243,11 @@ def sk_data(data_id):
     return f"d#{data_id}"
 
 
-# the bucket: ../doc_storage_impl.md#the-bucket
+def sk_upload_parted(upload_id):
+    return f"m#{upload_id}"
+
+
+# the bucket: ../doc_page_storage_impl.md#the-bucket
 
 
 def key_data(space_id, partition_id, data_id):
@@ -452,7 +476,11 @@ class DataInput:
                    they are kept
       key_upload   the object of the upload, when the bytes came by one
       data_id, key_staged   set once the bytes are placed (PartitionWrite.data_set):
-                   a second attempt of the same write uses the same blob"""
+                   a second attempt of the same write uses the same blob. an
+                   upload in parts comes with both set: its object is the blob
+      parted_row   the session of an upload in parts the write uses: removed by
+                   the transaction of the write, on the condition it is still
+                   complete, so one write only names it"""
 
     def __init__(self, info, data=None, key_upload=None):
         self.info = info
@@ -460,6 +488,7 @@ class DataInput:
         self.key_upload = key_upload
         self.data_id = None
         self.key_staged = None
+        self.parted_row = None
 
 
 # -------------------------------------------------------------------- service
@@ -485,6 +514,9 @@ class StorageService:
         self.config = config
         self.notify = notify
         self.limit = config["limit"]
+        # uploads in parts: None where the deployment has them off
+        parted = config.get("uploadParted") or {}
+        self.upload_parted = parted if parted.get("isEnabled") else None
         self.group_list_get = group_list_get
         self.user_get = user_get
         self.id_make = id_make
@@ -554,7 +586,9 @@ class StorageService:
         user = self.user_get(claims)
         if user.get("status") != STATUS_ACTIVE:
             raise ApiError(-8, "the account is disabled", {"reason": "accountDisabled"})
-        refusal = mfa_refusal_get(user, claims)
+        # a session another identity provider signed in never passed MFA: the app clients of
+        # such sessions are named by the deployment (config auth.clientIdFederatedList)
+        refusal = mfa_refusal_get(user, claims, client_id_federated_list=(self.config.get("auth") or {}).get("clientIdFederatedList") or [])
         if refusal is not None:
             code, reason, message = refusal
             raise ApiError(code, message, {"reason": reason})
@@ -589,13 +623,27 @@ class StorageService:
         api_set_list = list(API_SET_LIST)
         if self.notify is not None:
             api_set_list.append(API_SET_NOTIFY)
-        return {
+        answer = {
             "service": SERVICE_NAME,
             "contractVersion": CONTRACT_VERSION,
             "apiSetList": api_set_list,
             "auth": self.config["auth"],
             "clientInstanceHeader": CLIENT_INSTANCE_HEADER,
             "limit": self.limit_public(),
+        }
+        if self.upload_parted is not None:
+            api_set_list.append(API_SET_UPLOAD)
+            answer["upload"] = self.upload_parted_public()
+        return answer
+
+    def upload_parted_public(self):
+        parted = self.upload_parted
+        return {
+            "partSizeMin": int(parted["partSizeMin"]),
+            "partSizeDefault": int(parted["partSizeDefault"]),
+            "partSizeMax": int(parted["partSizeMax"]),
+            "partCountMax": int(parted["partCountMax"]),
+            "expireDay": int(parted["expireDay"]),
         }
 
     def account_get(self, ctx, args):
@@ -712,6 +760,7 @@ class StorageService:
             for partition_row in partition_row_list:
                 if not self.partition_purge(ctx, row, partition_row):
                     return {"space": space_public(self.space_row_need(ctx, args))}
+            self.upload_parted_sweep(ctx, row, is_all=True)
             try:
                 self.db.transact([
                     {"op": "delete", "pk": row["pk"], "sk": row["sk"], "cond": [("exists",), ("eq", "partitionCount", 0)]},
@@ -937,6 +986,8 @@ class StorageService:
             self.db.batch_delete(key_list)
             if not ctx.is_time_left():
                 return False
+        # its uploads in parts first: an unfinished one holds parts no prefix lists
+        self.upload_parted_sweep(ctx, space_row, partition_id=partition_id, is_all=True)
         for prefix in ("data", "upload", "temp"):
             if not self.bucket.delete_prefix(f"{prefix}/{space_id}/{partition_id}/", ctx.is_time_left):
                 return False
@@ -1053,6 +1104,10 @@ class StorageService:
         row like bytes said in a request when the item keeps them there."""
         if not ID_RANDOM_REGEX.match(upload_id):
             raise ApiError(-1, f"uploadId is not the id of an upload: {json.dumps(upload_id)}")
+        if self.upload_parted is not None:
+            row = self.db.get(pk_space(space_row["spaceId"]), sk_upload_parted(upload_id))
+            if row is not None:
+                return self.data_input_parted_read(space_row, partition_id, row)
         key = key_upload(space_row["spaceId"], partition_id, upload_id)
         size = self.bucket.head(key)
         if size is None:
@@ -1067,6 +1122,25 @@ class StorageService:
             if is_small:
                 chunk_list.append(chunk)
         return DataInput(builder.result(), data=b"".join(chunk_list) if is_small else None, key_upload=key)
+
+    def data_input_parted_read(self, space_row, partition_id, row):
+        """the bytes of an upload in parts: its object is already where the
+        version will keep it, and its size and hash are known from its parts,
+        so nothing of the bytes is read. it loses the tag that would expire it;
+        the write that names it removes its session (data.parted_row)."""
+        if row["partitionId"] != partition_id:
+            raise ApiError(-3, f"no upload {row['uploadId']} in the partition (not sent yet, or expired)")
+        if row["status"] != UPLOAD_PARTED_COMPLETE:
+            raise ApiError(-1, f"the upload {row['uploadId']} is not complete: send its parts, then complete it")
+        if row["timeExpireMs"] <= self.time_ms_get():
+            raise ApiError(-3, f"no upload {row['uploadId']} in the partition (not sent yet, or expired)")
+        key = key_data(space_row["spaceId"], partition_id, row["dataId"])
+        self.bucket.tag_clear(key)
+        data = DataInput({"size": int(row["size"]), "hash": row["hash"], "isText": False})
+        data.data_id = row["dataId"]
+        data.key_staged = key
+        data.parted_row = row
+        return data
 
     # ------------------------------------------------------------------- items
 
@@ -1553,6 +1627,240 @@ class StorageService:
             "timeExpire": time_text_get(ctx.time_ms + expire_sec * 1000, ctx.zone_min),
         }
 
+    # ---------------------------------------------------------- uploads in parts
+    #
+    # ../doc_page_storage_impl.md#uploads-in-parts. a session row per upload
+    # (s#{spaceId} / m#{uploadId}); the object is s3's multipart upload straight
+    # to data/{spaceId}/{partitionId}/{dataId}, the key the version will name.
+
+    def upload_parted_need(self):
+        if self.upload_parted is None:
+            raise ApiError(-3, "this deployment takes no upload in parts (the api set upload is off)")
+        return self.upload_parted
+
+    def upload_parted_row_need(self, ctx, args):
+        """(space row, session row) of a request naming an upload in parts of
+        its space; an expired session is gone (-3)."""
+        space_row = self.space_row_need(ctx, args)
+        upload_id = arg_text(args, "uploadId", 40)
+        if not ID_RANDOM_REGEX.match(upload_id):
+            raise ApiError(-1, f"uploadId is not the id of an upload: {json.dumps(upload_id)}")
+        row = self.db.get(pk_space(space_row["spaceId"]), sk_upload_parted(upload_id))
+        if row is None or row["timeExpireMs"] <= ctx.time_ms:
+            raise ApiError(-3, f"no upload {upload_id} in the space (never begun, named by a write, aborted or expired)")
+        return space_row, row
+
+    def upload_parted_public_row(self, ctx, row):
+        answer = {
+            "uploadId": row["uploadId"],
+            "partitionId": row["partitionId"],
+            "size": int(row["size"]),
+            "contentType": row["contentType"],
+            "partSize": int(row["partSize"]),
+            "partCount": int(row["partCount"]),
+            "meta": json.loads(row.get("metaJson") or "null"),
+            "status": row["status"],
+            "timeBegun": time_text_get(int(row["timeBegunMs"]), ctx.zone_min),
+            "timeExpire": time_text_get(int(row["timeExpireMs"]), ctx.zone_min),
+        }
+        if row.get("hash"):
+            answer["hash"] = row["hash"]
+        return answer
+
+    def upload_parted_part_size_get(self, row, part_number):
+        """the size the part of that number has: every part the size of the
+        session, the last what is left."""
+        part_count = int(row["partCount"])
+        part_size = int(row["partSize"])
+        return int(row["size"]) - part_size * (part_count - 1) if part_number == part_count else part_size
+
+    def upload_parted_drop(self, space_row, row):
+        """an upload in parts gone: its parts or its object, then its row."""
+        key = key_data(space_row["spaceId"], row["partitionId"], row["dataId"])
+        if row["status"] == UPLOAD_PARTED_COMPLETE:
+            self.bucket.delete([key])
+        else:
+            self.bucket.parted_abort(key, row["uploadIdS3"])
+        self.db.batch_delete([(row["pk"], row["sk"])])
+
+    def upload_parted_sweep(self, ctx, space_row, partition_id=None, is_all=False):
+        """the sessions of a space that expired (is_all: every one; partition_id:
+        only those of that partition) removed with their parts or objects:
+        nothing runs on its own, so a space is swept when it is asked about its
+        uploads, and when a partition or the space is removed."""
+        if self.upload_parted is None and not is_all:
+            return
+        for row in self.db.query(pk_space(space_row["spaceId"]), "m#"):
+            if partition_id is not None and row["partitionId"] != partition_id:
+                continue
+            if is_all or row["timeExpireMs"] <= ctx.time_ms:
+                try:
+                    self.upload_parted_drop(space_row, row)
+                except Exception as error:  # what is left is removed by the rules of the bucket
+                    print(f"upload {row['uploadId']} not removed: {error}")
+
+    def data_upload_parted_begin(self, ctx, args):
+        """an upload in parts begun: the bytes of one version, sent later part
+        by part. the part size asked is held within the bounds of the
+        deployment, and made larger when the parts would be too many."""
+        parted = self.upload_parted_need()
+        space_row, partition_id = self.partition_place_need(ctx, args)
+        self.partition_live_check(self.partition_row_need(space_row, partition_id))
+        size = arg_number(args, "size")
+        if size < 1:
+            raise ApiError(-1, "an upload in parts has a size of 1 byte at least (an empty version is said inline)")
+        if size > self.limit["dataSizeMax"]:
+            raise ApiError(-10, f"a version is at most {self.limit['dataSizeMax']} bytes", {"limit": "dataSizeMax"})
+        if space_row.get("size", 0) + size > self.limit["spaceSizeMax"]:
+            raise ApiError(-10, f"a space holds at most {self.limit['spaceSizeMax']} bytes", {"limit": "spaceSizeMax"})
+        content_type = arg_text(args, "contentType", 200, is_required=False).strip() or CONTENT_TYPE_UPLOAD_DEFAULT
+        part_size_asked = arg_number(args, "partSize", is_required=False) or int(parted["partSizeDefault"])
+        part_size = max(int(parted["partSizeMin"]), min(int(parted["partSizeMax"]), int(part_size_asked)))
+        part_count_max = int(parted["partCountMax"])
+        if -(-size // part_size) > part_count_max:
+            part_size = -(-size // part_count_max)
+            if part_size > int(parted["partSizeMax"]):
+                raise ApiError(-10, f"{size} bytes need more than {part_count_max} parts of at most {parted['partSizeMax']} bytes", {"limit": "dataSizeMax"})
+        part_count = max(1, -(-size // part_size))
+        meta = args.get("meta")
+        meta_json = ""
+        if meta is not None:
+            if not isinstance(meta, dict):
+                raise ApiError(-1, "meta must be a mapping")
+            meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+            if len(meta_json.encode("utf-8")) > UPLOAD_META_SIZE_MAX:
+                raise ApiError(-1, f"meta is at most {UPLOAD_META_SIZE_MAX} bytes as json")
+        self.upload_parted_sweep(ctx, space_row)
+        upload_id = self.id_random_make()
+        data_id = self.id_random_make()
+        upload_id_s3 = self.bucket.parted_create(key_data(space_row["spaceId"], partition_id, data_id), content_type)
+        row = {
+            "pk": pk_space(space_row["spaceId"]), "sk": sk_upload_parted(upload_id),
+            "uploadId": upload_id, "uploadIdS3": upload_id_s3, "partitionId": partition_id, "dataId": data_id,
+            "size": size, "contentType": content_type, "partSize": part_size, "partCount": part_count,
+            "metaJson": meta_json, "status": UPLOAD_PARTED_OPEN,
+            "timeBegunMs": ctx.time_ms, "timeExpireMs": ctx.time_ms + int(parted["expireDay"]) * DAY_MS,
+        }
+        self.db.batch_put([row])
+        answer = self.upload_parted_public_row(ctx, row)
+        return {key: answer[key] for key in ("uploadId", "partSize", "partCount", "timeExpire")}
+
+    def data_upload_parted_target(self, ctx, args):
+        """signed urls to PUT parts to, each for the size of its part and the
+        SHA-1 the page says of it (base64), which s3 checks."""
+        self.upload_parted_need()
+        space_row, row = self.upload_parted_row_need(ctx, args)
+        if row["status"] != UPLOAD_PARTED_OPEN:
+            raise ApiError(-1, f"the upload {row['uploadId']} is complete: it takes no more parts")
+        part_list = args.get("partList")
+        if not isinstance(part_list, list) or not part_list or len(part_list) > UPLOAD_PART_TARGET_MAX:
+            raise ApiError(-1, f"partList is a list of 1 to {UPLOAD_PART_TARGET_MAX} {{ partNumber, sha1 }}")
+        expire_sec = self.config["urlPutExpireSec"]
+        key = key_data(space_row["spaceId"], row["partitionId"], row["dataId"])
+        answer_list = []
+        for one in part_list:
+            if not isinstance(one, dict):
+                raise ApiError(-1, "a part of partList is { partNumber, sha1 }")
+            number = one.get("partNumber")
+            if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= int(row["partCount"]):
+                raise ApiError(-1, f"partNumber is 1 to {row['partCount']}: {json.dumps(number)}")
+            sha1 = one.get("sha1")
+            if not isinstance(sha1, str) or not SHA1_BASE64_REGEX.match(sha1):
+                raise ApiError(-1, f"sha1 of part {number} is the base64 of its SHA-1 (20 bytes)")
+            size = self.upload_parted_part_size_get(row, number)
+            answer_list.append({
+                "partNumber": number, "size": size, "method": "PUT",
+                "url": self.bucket.parted_url_part(key, row["uploadIdS3"], number, size, sha1, expire_sec),
+                "headerMap": {"x-amz-checksum-sha1": sha1},
+            })
+        return {"partList": answer_list, "timeExpire": time_text_get(ctx.time_ms + expire_sec * 1000, ctx.zone_min)}
+
+    def data_upload_parted_get(self, ctx, args):
+        """an upload in parts and the parts s3 holds of it now: what a page
+        resuming it does not send again."""
+        self.upload_parted_need()
+        space_row, row = self.upload_parted_row_need(ctx, args)
+        if row["status"] == UPLOAD_PARTED_COMPLETE:
+            part_list = [
+                {"partNumber": number, "size": self.upload_parted_part_size_get(row, number)}
+                for number in range(1, int(row["partCount"]) + 1)
+            ]
+        else:
+            held = self.bucket.parted_part_list(key_data(space_row["spaceId"], row["partitionId"], row["dataId"]), row["uploadIdS3"])
+            if held is None:
+                self.db.batch_delete([(row["pk"], row["sk"])])
+                raise ApiError(-3, f"no upload {row['uploadId']} in the space (its parts are gone)")
+            part_list = [{"partNumber": one["partNumber"], "size": one["size"], "sha1": one.get("sha1") or ""} for one in held]
+        return {"upload": self.upload_parted_public_row(ctx, row), "partList": part_list}
+
+    def data_upload_parted_complete(self, ctx, args):
+        """the parts made one object: every part 1..partCount, each of its
+        size. its hash is the one the page says (args hash: the SHA-1 of the
+        whole bytes, hex), as every version's is the SHA-1 of its bytes: the
+        bytes are more than this function reads in its time, and s3 checked
+        each part against the SHA-1 the page said of it as it came. asked
+        again with the same hash, the complete upload is answered as it is."""
+        self.upload_parted_need()
+        space_row, row = self.upload_parted_row_need(ctx, args)
+        digest = args.get("hash")
+        if not isinstance(digest, str) or not SHA1_HEX_REGEX.match(digest):
+            raise ApiError(-1, "hash is the SHA-1 of the whole bytes, in hex (40 lower case digits)")
+        if row["status"] == UPLOAD_PARTED_COMPLETE:
+            if row["hash"] != digest:
+                raise ApiError(-1, f"the upload {row['uploadId']} was completed with another hash")
+            return {"uploadId": row["uploadId"], "size": int(row["size"]), "hash": row["hash"]}
+        key = key_data(space_row["spaceId"], row["partitionId"], row["dataId"])
+        held = self.bucket.parted_part_list(key, row["uploadIdS3"])
+        if held is None:
+            self.db.batch_delete([(row["pk"], row["sk"])])
+            raise ApiError(-3, f"no upload {row['uploadId']} in the space (its parts are gone)")
+        held_by_number = {one["partNumber"]: one for one in held}
+        missing_list = []
+        wrong_list = []
+        for number in range(1, int(row["partCount"]) + 1):
+            one = held_by_number.get(number)
+            if one is None:
+                missing_list.append(number)
+            elif one["size"] != self.upload_parted_part_size_get(row, number) or not one.get("sha1"):
+                wrong_list.append(number)
+        if missing_list or wrong_list:
+            said = []
+            if missing_list:
+                said.append(f"part(s) not sent: {', '.join(str(one) for one in missing_list[:20])}{' ...' if len(missing_list) > 20 else ''}")
+            if wrong_list:
+                said.append(f"part(s) of another size: {', '.join(str(one) for one in wrong_list[:20])}")
+            raise ApiError(-1, f"the upload {row['uploadId']} is not whole: " + "; ".join(said), {"partMissingList": missing_list, "partWrongList": wrong_list})
+        part_list = [held_by_number[number] for number in range(1, int(row["partCount"]) + 1)]
+        self.bucket.parted_complete(key, row["uploadIdS3"], part_list)
+        try:
+            self.db.transact([{
+                "op": "update", "pk": row["pk"], "sk": row["sk"],
+                "set": {"status": UPLOAD_PARTED_COMPLETE, "hash": digest, "timeCompletedMs": ctx.time_ms},
+                "cond": [("exists",)],
+            }])
+        except DbConflict:
+            raise ApiError(-3, f"no upload {row['uploadId']} in the space (aborted meanwhile)")
+        return {"uploadId": row["uploadId"], "size": int(row["size"]), "hash": digest}
+
+    def data_upload_parted_abort(self, ctx, args):
+        """an upload in parts given up: its parts (or its object) removed."""
+        self.upload_parted_need()
+        space_row, row = self.upload_parted_row_need(ctx, args)
+        self.upload_parted_drop(space_row, row)
+        return {}
+
+    def data_upload_parted_list(self, ctx, args):
+        """the uploads in parts of a space not named by a write yet: open, or
+        complete. the expired ones are removed first."""
+        self.upload_parted_need()
+        space_row = self.space_row_find(ctx, args)
+        if space_row is None:
+            return {"uploadList": []}
+        self.upload_parted_sweep(ctx, space_row)
+        row_list = self.db.query(pk_space(space_row["spaceId"]), "m#")
+        row_list.sort(key=lambda one: one["timeBegunMs"])
+        return {"uploadList": [self.upload_parted_public_row(ctx, row) for row in row_list]}
+
     # ------------------------------------------------------------ notifications
 
     def notify_ticket(self, ctx, args):
@@ -1657,6 +1965,8 @@ class PartitionWrite:
         self.data_row_list = []
         self.data_drop_list = []
         self.upload_key_list = []
+        # the sessions of uploads in parts this write names: removed by its transaction
+        self.parted_row_list = []
 
     def is_changed(self):
         return bool(
@@ -1811,6 +2121,11 @@ class PartitionWrite:
         if data.data_id is None:
             data.data_id = self.ctx.id_random_make()
         place = item_logic.data_place_choose(item.get("storagePreference", ""), data.info["size"], self.service.limit)
+        # bytes the request does not hold (an upload in parts, already an object) stay an object
+        if data.data is None and data.key_staged is not None:
+            place = item_logic.DATA_PLACE_S3
+        if data.parted_row is not None and all(one["sk"] != data.parted_row["sk"] for one in self.parted_row_list):
+            self.parted_row_list.append(data.parted_row)
         version["dataId"] = data.data_id
         version["dataPlace"] = place
         if place == item_logic.DATA_PLACE_ROW:
@@ -1905,6 +2220,12 @@ class PartitionWrite:
                 "op": "update", "pk": pk_user(self.ctx.user_id), "sk": SK_ACCOUNT, "add": {"size": size_delta},
             })
         action_list = head_list + action_list
+        # an upload in parts is named by one write: its session goes with it, on the condition it is
+        # still there and complete (two writes naming it at once: one of them is applied)
+        index_parted_list = []
+        for row in self.parted_row_list:
+            index_parted_list.append(len(action_list))
+            action_list.append({"op": "delete", "pk": row["pk"], "sk": row["sk"], "cond": [("eq", "status", "complete")]})
 
         # the small blobs go with the transaction while it has room for them;
         # else they are written before it (nothing names them yet)
@@ -1936,6 +2257,8 @@ class PartitionWrite:
         except DbConflict as conflict:
             if index_space is not None and conflict.index_list == [index_space]:
                 raise self.error_space_full()
+            if conflict.index_list and set(conflict.index_list) <= set(index_parted_list):
+                raise ApiError(-3, "the upload was named by another write (an upload in parts is named once)")
             raise
 
     def error_space_full(self):

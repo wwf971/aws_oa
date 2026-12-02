@@ -2,8 +2,8 @@
 # order:
 #   data table -> data bucket (cors, lifecycle) -> lambda role -> lambda
 #   function -> http api (cors, jwt authorizer, routes, throttle)
-# and, when the config turns the notification channel on (doc_storage.notify.
-# enabled, doc_storage_impl.md#notifications):
+# and, when the config turns the notification channel on (doc_page_storage.notify.
+# enabled, doc_page_storage_impl.md#notifications):
 #   notify table (time to live) and websocket api before the role (the role
 #   names them), its routes, stage and invoke permission after the lambda.
 # with it off, what an earlier run made of the channel is removed, and the
@@ -11,7 +11,7 @@
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # what was made is saved to config_gen.yaml (the api endpoint, the names).
-# the design of every resource is in doc_storage_impl.md.
+# the design of every resource is in doc_page_storage_impl.md.
 #
 # generic ensure/delete logic lives in /aws_utils/ (see
 # /doc/aws_oa_impl.md#shared-utilities-aws_utils); this script only holds
@@ -98,6 +98,10 @@ from config_gen import (
 )
 
 DIR_BACKEND = DIR_SELF / "backend"
+sys.path.insert(0, str(DIR_BACKEND))
+
+# the tag of an object sent in parts until a write names it (backend/storage_s3.py)
+from storage_s3 import UPLOAD_TAG_KEY, UPLOAD_TAG_VALUE  # noqa: E402
 
 # the one route answered without a token, and the routes of everything else.
 # the methods are named one by one (no ANY), so an OPTIONS request matches no
@@ -154,7 +158,7 @@ def args_parse():
 
 def data_table_ensure(dynamodb, table_name):
     """the one table of the service: PK pk + SK sk, both texts, no index.
-    what its rows are: doc_storage_impl.md#the-table."""
+    what its rows are: doc_page_storage_impl.md#the-table."""
     table_ensure(
         dynamodb,
         table_name,
@@ -172,11 +176,14 @@ def data_table_ensure(dynamodb, table_name):
 # --------------------------------------------------------------------- bucket
 
 
-def data_bucket_ensure(s3, bucket_name, region, name_prefix, upload_keep_day):
+def data_bucket_ensure(s3, bucket_name, region, name_prefix, upload_keep_day, upload_parted_expire_day=1):
     """the private bucket of the bytes of large versions
-    (doc_storage_impl.md#the-bucket), with what a browser needs to PUT and
-    GET through signed urls (cors), and the rules that remove what no
-    version names (lifecycle)."""
+    (doc_page_storage_impl.md#the-bucket), with what a browser needs to PUT and
+    GET through signed urls (cors: any header, so the SHA-1 a part is signed
+    for, x-amz-checksum-sha1, passes), and the rules that remove what no
+    version names (lifecycle): an unfinished upload in parts is aborted, and
+    an object sent in parts that no write named (still tagged) removed, the
+    day after its session expired."""
     bucket_ensure(s3, bucket_name, region)
     s3.put_bucket_cors(
         Bucket=bucket_name,
@@ -210,16 +217,27 @@ def data_bucket_ensure(s3, bucket_name, region, name_prefix, upload_keep_day):
                     "Status": "Enabled",
                     "Expiration": {"Days": upload_keep_day},
                 },
+                # an upload in parts not completed while its session lasts
                 {
                     "ID": "abort-multipart",
                     "Filter": {"Prefix": ""},
                     "Status": "Enabled",
-                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": upload_parted_expire_day + 1},
+                },
+                # an object sent in parts no write named: it keeps the tag of an upload
+                {
+                    "ID": "expire-upload-parted",
+                    "Filter": {"Tag": {"Key": UPLOAD_TAG_KEY, "Value": UPLOAD_TAG_VALUE}},
+                    "Status": "Enabled",
+                    "Expiration": {"Days": upload_parted_expire_day + 1},
                 },
             ]
         },
     )
-    print(f"  lifecycle (upload/ and temp/ removed after {upload_keep_day} day(s)): ok")
+    print(
+        f"  lifecycle (upload/ and temp/ removed after {upload_keep_day} day(s); "
+        f"uploads in parts nobody named after {upload_parted_expire_day + 1}): ok"
+    )
     # the name of a bucket holds no '_', so the bucket of a test stack does
     # not carry its prefix letter for letter: the tag does
     step_try(
@@ -273,7 +291,13 @@ def role_policy_build(names, region, account_id, notify_api_id=None):
             {
                 "Sid": "DataBucketObjects",
                 "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                # PutObject covers the multipart upload (create, parts, complete); the tag
+                # of an object sent in parts is set at its creation and removed when named
+                "Action": [
+                    "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+                    "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts",
+                    "s3:PutObjectTagging", "s3:DeleteObjectTagging", "s3:GetObjectTagging",
+                ],
                 "Resource": f"{arn_bucket}/*",
             },
             {
@@ -333,7 +357,7 @@ def api_lambda_ensure(
     return lambda_function_ensure(
         lambda_client,
         names["lambda_function"],
-        config["doc_storage"]["lambda"],
+        config["doc_page_storage"]["lambda"],
         role_arn,
         lambda_env_build(names, service_config, notify_endpoint),
         lambda_zip_build(
@@ -452,7 +476,7 @@ def data_table_delete(dynamodb, table_name):
 
 def architecture_ensure(config, names):
     region = config["aws"]["region_name"]
-    service = config["doc_storage"]
+    service = config["doc_page_storage"]
 
     cognito_gen = cognito_gen_load()
     pool_id = cognito_gen["cognito"]["user_pool_id"]
@@ -475,6 +499,7 @@ def architecture_ensure(config, names):
     step_try(
         f"the data bucket {names['bucket_data']} with its cors and lifecycle",
         data_bucket_ensure, s3, names["bucket_data"], region, config["name_prefix"], service["data"]["upload_keep_day"],
+        int((service.get("upload_parted") or {}).get("expire_day", 1)),
     )
 
     # the notification channel: its table and its api before the role,
@@ -489,7 +514,7 @@ def architecture_ensure(config, names):
             notify_api_id = ws_api[0]
             notify_url, notify_endpoint = websocket_endpoint_build(ws_api[1], NOTIFY_STAGE)
     else:
-        print("notifications are off in the config (doc_storage.notify.enabled): deployed without the channel")
+        print("notifications are off in the config (doc_page_storage.notify.enabled): deployed without the channel")
     service_config = service_config_build(config, cognito_gen, notify_url)
 
     is_role_ok, role_arn = step_try(
@@ -535,7 +560,7 @@ def architecture_ensure(config, names):
         notify_remove(dynamodb, apigw, lambda_client, names)
 
     config_gen = config_gen_load()
-    config_gen["doc_storage"] = {
+    config_gen["doc_page_storage"] = {
         "api_endpoint": api_endpoint,
         "api_id": api_id,
         "lambda_function": names["lambda_function"],

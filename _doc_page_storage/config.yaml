@@ -3,7 +3,7 @@
 # /config/config.yaml + config.0.yaml.
 # cognito ids (user pool id, app client ids) and the user table name are not
 # configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
-# what the service is for: doc_storage_req.md; how it is built: doc_storage_impl.md.
+# what the service is for: doc_page_storage_req.md; how it is built: doc_page_storage_impl.md.
 
 # unified name prefix of all aws resource instances of THIS service (table,
 # bucket, lambda, role, api). resource names terminate it with the '--'
@@ -11,9 +11,9 @@
 # so '--' must not occur inside the prefix itself. the bucket name is unique
 # across ALL aws accounts and holds lowercase letters, digits and hyphens
 # only, so the prefix does too. style: {user alias}-{year}-{sub-project name}.
-name_prefix: alice123-2026-doc-storage
+name_prefix: alice123-2026-doc-page-storage
 
-doc_storage:
+doc_page_storage:
   cognito:
     # the cognito group a token must carry to use the service at all (-8,
     # reason groupRequired, without it). '' = every active account
@@ -56,7 +56,25 @@ doc_storage:
     # this many days
     upload_keep_day: 1
 
-  # the notification channel (doc_storage_impl.md#notifications): a page
+  # uploads in parts (doc_page_storage_impl.md#uploads-in-parts; the api set
+  # upload of the contract): the bytes of one version sent as parts, each
+  # signed for its size and its SHA-1 and checked by s3, paused and resumed by
+  # the page, never read by the lambda. false: GET /status does not list
+  # upload, and its routes are -3
+  upload_parted:
+    enabled: true
+    # s3: every part but the last is at least 5 MB, at most 5 GB
+    part_size_min: 5242880
+    part_size_default: 8388608
+    part_size_max: 67108864
+    # s3: at most 10000 parts
+    part_count_max: 10000
+    # a session not completed and named by a write within this many days is
+    # gone: refused, swept when its space is asked about its uploads, and its
+    # parts or object removed by the rules of the bucket (the day after)
+    expire_day: 2
+
+  # the notification channel (doc_page_storage_impl.md#notifications): a page
   # keeps a websocket to the service and hears of the changes made to the
   # partitions of its spaces elsewhere, by another tab, device or program.
   # false: the service is deployed without it (no websocket api, no table of

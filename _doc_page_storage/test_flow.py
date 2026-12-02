@@ -59,6 +59,11 @@ LIMIT_TEST = {
     "itemMetaSizeMax": 40000,
 }
 ANSWER_INLINE_MAX_TEST = 3000
+# uploads in parts in memory: small parts, so a few kilobytes make several of them
+# (s3 itself refuses a part under 5 MB that is not the last: on aws the flow sends one part)
+UPLOAD_PARTED_TEST = {
+    "isEnabled": True, "partSizeMin": 1000, "partSizeDefault": 2000, "partSizeMax": 30000, "partCountMax": 40, "expireDay": 2,
+}
 
 SPACE = "cloud"
 OWNER_REF = "frontend:w6abcdefghi"
@@ -75,6 +80,8 @@ class FlowEnv:
     limit = LIMIT_TEST
     answer_inline_max = ANSWER_INLINE_MAX_TEST
     is_notify = False
+    # the config of uploads in parts the service runs with ({ isEnabled: False }: off)
+    upload_parted = UPLOAD_PARTED_TEST
 
     def call(self, method, path, args=None, user="a", header_dict=None):
         raise NotImplementedError
@@ -98,6 +105,10 @@ class FlowEnv:
         raise NotImplementedError
 
     def object_key_list(self):
+        raise NotImplementedError
+
+    def object_tagged_list(self):
+        """the objects of the bucket carrying the tag of an upload in parts"""
         raise NotImplementedError
 
     def row_count(self):
@@ -178,6 +189,7 @@ def flow_run(env):
     flow_lock(env, state)
     flow_record(env, state)
     flow_data_large(env, state)
+    flow_upload_parted(env, state)
     flow_storage_preference(env)
     flow_limit(env, state)
     flow_group(env, state)
@@ -196,8 +208,14 @@ def flow_status(env):
     step("status: answered without a token")
     data = ok(env, "GET", "/status", user=None)
     check(data["service"] == "react-doc-storage" and data["contractVersion"] == 1, "service and contractVersion")
-    api_set_list = ["item", "partition", "cache", "auth"] + (["notify"] if env.is_notify else [])
-    check(data["apiSetList"] == api_set_list, f"apiSetList, {'with' if env.is_notify else 'without'} notify: {data['apiSetList']}")
+    is_parted = bool(env.upload_parted.get("isEnabled"))
+    api_set_list = ["item", "partition", "cache", "auth"] + (["notify"] if env.is_notify else []) + (["upload"] if is_parted else [])
+    check(data["apiSetList"] == api_set_list, f"apiSetList, {'with' if env.is_notify else 'without'} notify, {'with' if is_parted else 'without'} upload: {data['apiSetList']}")
+    if is_parted:
+        check(data["upload"] == {key: env.upload_parted[key] for key in ("partSizeMin", "partSizeDefault", "partSizeMax", "partCountMax", "expireDay")},
+              f"upload says the bounds of a part and how long a session lasts: {data['upload']}")
+    else:
+        check("upload" not in data, "no upload where the deployment has them off")
     check(data.get("clientInstanceHeader") == "X-Client-Instance-Id", "it says it takes the header of the client instance")
     auth = data["auth"]
     check(auth["kind"] == "cognito" and auth["region"] and auth["userPoolId"] and isinstance(auth["clientIdList"], list) and auth["clientIdList"],
@@ -769,6 +787,102 @@ def flow_data_large(env, state):
     text_read_list = [one["text"] if "text" in one else env.download(one["dataUrl"])[1].decode() for one in version_list]
     check(text_read_list == text_list, "and every version gives its bytes either way")
     state["itemIdManyList"] = [one["itemId"] for one in request_list]
+
+
+def sha1_base64(data):
+    return base64.b64encode(hashlib.sha1(data).digest()).decode()
+
+
+def flow_upload_parted(env, state):
+    """uploads in parts: begun, parts signed and sent, resumed, completed,
+    named by one write; given up. in memory the parts are small and many; on
+    aws, under the small dataSizeMax of the flow, one part (s3 refuses a part
+    under 5 MB that is not the last)."""
+    place = state["place"]
+    parted = env.upload_parted
+    if not parted.get("isEnabled"):
+        step("uploads in parts: off in this deployment")
+        refused(env, -3, 404, "begin, where the deployment has them off", "POST", "/data/upload/parted/begin", dict(place, size=10))
+        return
+    step("uploads in parts: begun")
+    size = min(env.limit["dataSizeMax"] - 1, parted["partSizeDefault"] * 2 + parted["partSizeDefault"] // 2)
+    data_big = bytes((index * 13 + 5) % 253 for index in range(size))
+    refused(env, -1, 400, "an upload in parts of 0 bytes", "POST", "/data/upload/parted/begin", dict(place, size=0))
+    refused(env, -10, 413, "one over dataSizeMax", "POST", "/data/upload/parted/begin", dict(place, size=env.limit["dataSizeMax"] + 1), limit="dataSizeMax")
+    refused(env, -3, 404, "one into a partition the space does not have", "POST", "/data/upload/parted/begin", dict(place, partitionId="w4zzzzzzzzz", size=10))
+    refused(env, -1, 400, "meta that is no mapping", "POST", "/data/upload/parted/begin", dict(place, size=10, meta=[1]))
+    refused(env, -1, 400, "meta over 1 KB", "POST", "/data/upload/parted/begin", dict(place, size=10, meta={"name": "x" * 1100}))
+    meta = {"name": "film.mov", "size": size, "lastModified": 1790000000000}
+    begun = ok(env, "POST", "/data/upload/parted/begin", dict(place, size=size, contentType="video/quicktime", meta=meta, timeZone="+09"))
+    part_size = begun["partSize"]
+    part_count = begun["partCount"]
+    check(part_size == max(parted["partSizeMin"], min(parted["partSizeMax"], parted["partSizeDefault"])) and part_count == -(-size // part_size),
+          f"the part size of the deployment, and the parts it takes: {part_count} of {part_size}")
+    check(begun["timeExpire"].endswith("+09") and set(begun) == {"uploadId", "partSize", "partCount", "timeExpire"}, f"and when the session expires: {begun['timeExpire']}")
+    upload_id = begun["uploadId"]
+    part_list = [data_big[index * part_size:(index + 1) * part_size] for index in range(part_count)]
+
+    step("uploads in parts: parts signed and sent")
+    refused(env, -1, 400, "a part number out of the upload", "POST", "/data/upload/parted/target", dict(place, uploadId=upload_id, partList=[{"partNumber": part_count + 1, "sha1": sha1_base64(b"x")}]))
+    refused(env, -1, 400, "a sha1 that is not base64 of 20 bytes", "POST", "/data/upload/parted/target", dict(place, uploadId=upload_id, partList=[{"partNumber": 1, "sha1": "abc"}]))
+    refused(env, -3, 404, "an upload the space does not have", "POST", "/data/upload/parted/target", dict(place, uploadId="zzzzzzzzzzzzzzzz", partList=[{"partNumber": 1, "sha1": sha1_base64(b"x")}]))
+    target = ok(env, "POST", "/data/upload/parted/target", dict(place, uploadId=upload_id, partList=[{"partNumber": index + 1, "sha1": sha1_base64(one)} for index, one in enumerate(part_list)]))
+    check([one["partNumber"] for one in target["partList"]] == list(range(1, part_count + 1)) and all(one["method"] == "PUT" for one in target["partList"]),
+          "a signed url per part")
+    check([one["size"] for one in target["partList"]] == [len(one) for one in part_list], "each for the size of its part, the last what is left")
+    check(target["partList"][0]["headerMap"] == {"x-amz-checksum-sha1": sha1_base64(part_list[0])}, "sent with the SHA-1 it was signed for")
+    first = target["partList"][0]
+    other = bytes(len(part_list[0]))
+    check(env.upload(first["url"], first["headerMap"], other) in (400, 403), "a body of another SHA-1 than said is refused")
+    check(env.upload(first["url"], {"x-amz-checksum-sha1": sha1_base64(other)}, other) in (400, 403), "and another SHA-1 than signed")
+    if part_count > 1:
+        check(env.upload(first["url"], first["headerMap"], part_list[0][:-1]) in (400, 403), "and a body of another size")
+    for one, data in list(zip(target["partList"], part_list))[:-1]:
+        check(env.upload(one["url"], one["headerMap"], data) == 200, f"part {one['partNumber']} is sent")
+
+    step("uploads in parts: resumed, completed")
+    held = ok(env, "GET", "/data/upload/parted/get", dict(place, uploadId=upload_id))
+    check([one["partNumber"] for one in held["partList"]] == list(range(1, part_count)), f"get says the parts s3 holds: {[one['partNumber'] for one in held['partList']]}")
+    check([one["sha1"] for one in held["partList"]] == [sha1_base64(one) for one in part_list[:-1]], "each with the SHA-1 it came with: a page resuming with a changed file sends those parts again")
+    check(held["upload"]["meta"] == meta and held["upload"]["status"] == "open" and held["upload"]["size"] == size, "and the session, with the meta the page gave it")
+    hash_whole = sha1(data_big)
+    refused(env, -1, 400, "complete without the hash of the whole bytes", "POST", "/data/upload/parted/complete", dict(place, uploadId=upload_id))
+    status, answer = env.call("POST", "/data/upload/parted/complete", dict(place, uploadId=upload_id, hash=hash_whole))
+    check(status == 400 and answer["code"] == -1 and answer["data"]["partMissingList"] == [part_count], f"complete refuses what is not whole, naming the part missing: {answer}")
+    refused(env, -1, 400, "a write naming an upload not complete", "POST", "/item/create", dict(place, lang="", uploadId=upload_id))
+    last = target["partList"][-1]
+    check(env.upload(last["url"], last["headerMap"], part_list[-1]) == 200, "the last part is sent")
+    done = ok(env, "POST", "/data/upload/parted/complete", dict(place, uploadId=upload_id, hash=hash_whole))
+    check(done == {"uploadId": upload_id, "size": size, "hash": hash_whole}, "complete: its size, its hash the SHA-1 of the whole bytes the page said")
+    check(ok(env, "POST", "/data/upload/parted/complete", dict(place, uploadId=upload_id, hash=hash_whole)) == done, "complete asked again answers the same")
+    refused(env, -1, 400, "complete asked again with another hash", "POST", "/data/upload/parted/complete", dict(place, uploadId=upload_id, hash=sha1(b"other")))
+    refused(env, -1, 400, "a part signed for a complete upload", "POST", "/data/upload/parted/target", dict(place, uploadId=upload_id, partList=[{"partNumber": 1, "sha1": sha1_base64(b"x")}]))
+    listed = ok(env, "GET", "/data/upload/parted/list", {"space": SPACE})["uploadList"]
+    check([(one["uploadId"], one["status"], one["hash"]) for one in listed] == [(upload_id, "complete", hash_whole)], "list says it, complete, waiting for a write")
+    check(len(env.object_tagged_list()) == 1, "its object is there, tagged as an upload")
+
+    step("uploads in parts: named by one write")
+    refused(env, -3, 404, "the upload named in another partition", "POST", "/item/create", dict(state["placeOther"], lang="", uploadId=upload_id))
+    data = ok(env, "POST", "/item/create", dict(place, lang="", contentType="video/quicktime", fileExt="mov", uploadId=upload_id, groupPath="film"))
+    revision_step(env, state, data, "item/create with an upload in parts")
+    item_id = data["item"]["itemId"]
+    check(data["version"]["size"] == size and data["version"]["hash"] == hash_whole and data["version"]["isText"] is False, "the version has its size and hash, the same as the bytes sent whole would have; it is bytes")
+    check(data["item"]["versionList"][0]["dataPlace"] == "objectStorage", "kept in object storage")
+    version = item_read(env, place, item_id)[1]
+    check(env.download(version["dataUrl"]) == (200, data_big), "its bytes are read back whole")
+    check(env.object_tagged_list() == [], "its object no longer carries the tag of an upload")
+    refused(env, -3, 404, "the upload named twice", "POST", "/item/create", dict(place, lang="", uploadId=upload_id))
+    check(ok(env, "GET", "/data/upload/parted/list", {"space": SPACE})["uploadList"] == [], "and list has it no more")
+    data = ok(env, "POST", "/item/remove", dict(place, itemId=item_id))
+    revision_step(env, state, data, "item/remove of the item")
+
+    step("uploads in parts: given up")
+    begun = ok(env, "POST", "/data/upload/parted/begin", dict(place, size=size))
+    target = ok(env, "POST", "/data/upload/parted/target", dict(place, uploadId=begun["uploadId"], partList=[{"partNumber": 1, "sha1": sha1_base64(part_list[0])}]))
+    check(env.upload(target["partList"][0]["url"], target["partList"][0]["headerMap"], part_list[0]) == 200, "a part is sent")
+    check(ok(env, "POST", "/data/upload/parted/abort", dict(place, uploadId=begun["uploadId"])) == {}, "abort")
+    refused(env, -3, 404, "get after abort", "GET", "/data/upload/parted/get", dict(place, uploadId=begun["uploadId"]))
+    check(ok(env, "GET", "/data/upload/parted/list", {"space": SPACE})["uploadList"] == [], "list has nothing")
 
 
 def flow_storage_preference(env):
