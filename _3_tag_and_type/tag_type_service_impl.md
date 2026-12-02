@@ -1,6 +1,6 @@
 # tag / type service implementation plan
 
-Independent tag and type services on aws. Tags/types are named entities owned by one user, organized in parent-child trees, and attachable to resource objects (assets of `../_1_asset_service` or anything else that has an id). All data lives in dynamodb, the api runs in lambda behind api gateway, and login reuses the cognito user pool of `../_0_auth_cognito`. Tag/type names are also char-level searchable through the local es service of `../_2_local_es` (each side owns one index there). No frontend yet: clients call the http api endpoint directly with a cognito jwt.
+Independent tag and type services on aws. Tags/types are named entities owned by one user, organized in parent-child trees, and attachable to resource objects (assets of `../_doc_page_asset` or anything else that has an id). All data lives in dynamodb, the api runs in lambda behind api gateway, and login reuses the cognito user pool of `../_0_auth_cognito`. Tag/type names are also char-level searchable through the local es service of `../_2_local_es` (each side owns one index there). No frontend yet: clients call the http api endpoint directly with a cognito jwt.
 
 ```text
 client (jwt in Authorization header)
@@ -273,4 +273,4 @@ notes:
 - api gateway v2 has no fine-grained action names; access is controlled by http verb on the `apigateway:*` arn space.
 - the lambda uses `dynamodb:TransactWriteItems` internally; it needs no extra iam action, transactions are authorized through the per-item actions (PutItem/DeleteItem) already in the lambda role.
 - the EsRequester statements are the requester policy of `../_2_local_es` (refer to `../_2_local_es/local_es_impl.md#aws-config`): the ensure/test scripts ensure and delete the name indices themselves. The deployed lambda holds the same two permissions through its execution role.
-- permissions of `_0_auth_cognito` (cognito + user table) are documented in `../_0_auth_cognito/test_cognito_impl.md`.
+- permissions of `_0_auth_cognito` (cognito + user table) are documented in `../_0_auth_cognito/auth_cognito_impl.md`.

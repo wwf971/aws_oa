@@ -19,7 +19,7 @@
 #            assumability: simply rerun a few minutes later.
 #            the temp asset lambda needs the deployed asset bucket name
 #            (s3 prefix delete after the dynamodb transaction); that name
-#            is read from _1_asset_service/config_gen.yaml.
+#            is read from _doc_page_asset/config_gen.yaml.
 #   api      checks that the DEPLOYED http api rejects requests without a
 #            cognito jwt; requires ensure_architect.py to have been run
 #            (reads the api endpoint from config_gen.yaml).
@@ -83,7 +83,7 @@ ITEM_LIST = ["api", "backend"]
 ITEM_LIST_DEFAULT = ["backend"]
 
 DIR_SELF = Path(__file__).resolve().parent
-DIR_ASSET_SERVICE = DIR_SELF.parent / "_1_asset_service" / "legacy"
+DIR_ASSET_SERVICE = DIR_SELF.parent / "_doc_page_asset" / "legacy"
 DIR_ASSET_BACKEND = DIR_ASSET_SERVICE / "backend"
 PATH_ASSET_CONFIG_GEN = DIR_ASSET_SERVICE / "config_gen.yaml"
 
@@ -686,20 +686,20 @@ def asset_bucket_load():
         raise SystemExit(
             f"{PATH_ASSET_CONFIG_GEN} not found: the asset-delete flow "
             "needs the asset service bucket, run "
-            "_1_asset_service/ensure_architect.py first"
+            "_doc_page_asset/ensure_architect.py first"
         )
     with open(PATH_ASSET_CONFIG_GEN) as f:
         asset_gen = yaml.safe_load(f)
     bucket_asset = (asset_gen.get("asset_service") or {}).get("bucket_asset")
     if not bucket_asset:
         raise SystemExit(
-            "bucket_asset missing from _1_asset_service/config_gen.yaml"
+            "bucket_asset missing from _doc_page_asset/config_gen.yaml"
         )
     return bucket_asset
 
 
 def asset_node_table_ensure(dynamodb, table_name):
-    """same schema as _1_asset_service/ensure_architect.py asset_node_table_ensure."""
+    """same schema as _doc_page_asset/ensure_architect.py asset_node_table_ensure."""
     table_ensure(
         dynamodb,
         table_name,

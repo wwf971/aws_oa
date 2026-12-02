@@ -58,6 +58,7 @@
 
 import base64
 import json
+import traceback
 import os
 import string
 import time
@@ -156,6 +157,23 @@ user_id_cache = {}
 
 
 def lambda_handler(event, context):
+    """every answer of this service is {code, message, data} and nothing
+    else at the top level. what a route did not foresee (a field of a wrong
+    type, an aws call that failed) is answered in that shape too, with http
+    500, instead of the error shape of the lambda runtime."""
+    try:
+        return request_handle(event, context)
+    except ApiError as error:
+        return resp(error.http_status, error.code, message=error.message)
+    except Exception as error:  # noqa: BLE001
+        traceback.print_exc()
+        return resp(
+            500, -1,
+            message=f"the service failed unexpectedly ({type(error).__name__})",
+        )
+
+
+def request_handle(event, context):
     method = event["requestContext"]["http"]["method"]
     path = event["rawPath"]
     claims = event["requestContext"]["authorizer"]["jwt"]["claims"]
@@ -291,7 +309,13 @@ def body_parse(event):
         return {}
     if event.get("isBase64Encoded"):
         raw = base64.b64decode(raw).decode()
-    return json.loads(raw)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise ApiError(-1, "the request body is not json")
+    if not isinstance(body, dict):
+        raise ApiError(-1, "the request body is a json object")
+    return body
 
 
 # ---------------------------------------------------------------- auth / user

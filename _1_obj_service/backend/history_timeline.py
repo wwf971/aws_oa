@@ -13,7 +13,12 @@
 # entry, and an empty list means no parent: a version is always allowed to
 # have, or be set (PATCH) to have, no parent. the parent_list is a
 # historical record: it is not rewritten when versions are later moved or
-# deleted.
+# deleted — except when a delete asks for it explicitly with
+# ?is_parent_relinked=true: then every version whose parent points at the
+# deleted version gets the deleted version's parent instead (or no parent,
+# when the deleted version had none), in the same transaction as the delete.
+# this serves application layers that maintain backup chains (e.g.
+# _app_prompt): deleting one backup keeps the chain connected.
 #
 # history of an object can be manipulated with few limitations: a version
 # can be moved to another time point (delete + put in one transaction), any
@@ -37,6 +42,7 @@ import relationship
 from service_shared import (
     ApiError,
     alias_parse,
+    bool_parse,
     data_parse,
     item_typed,
     now_ms,
@@ -376,13 +382,17 @@ def api_version_delete(model, obj, version_id, query):
     relationship can not be deleted. HEAD needs no special treatment beyond
     the rel-head table: after deleting the latest version, the version before
     it is the HEAD, and the table follows its rel_host_list in the same
+    transaction.
+
+    by default the parent_list of the other versions is a historical record
+    and stays untouched; with ?is_parent_relinked=true every version whose
+    parent points at the deleted version gets the deleted version's parent
+    instead (or no parent, when the deleted version had none), in the SAME
     transaction."""
     time_stamp = version_time_parse(version_id)
-    version_get(model, obj["obj_id"], time_stamp)
-    stamp_set = {
-        int(key["time_stamp"]) for key in version_key_list(model, obj["obj_id"])
-    }
-    if len(stamp_set) == 1:
+    version_deleted = version_get(model, obj["obj_id"], time_stamp)
+    versions = version_list_range(model, obj["obj_id"])
+    if len(versions) == 1:
         raise ApiError(-1, "deleting the only remaining version is not allowed")
     relationship.rel_pin_check(obj["obj_id"], str(time_stamp))
 
@@ -394,12 +404,44 @@ def api_version_delete(model, obj, version_id, query):
         ),
         obj_touch_build(model, obj, now_ms(), time_zone),
     ]
+
+    child_count_relinked = 0
+    if bool_parse(query, "is_parent_relinked", False):
+        for child in child_relink_list_build(versions, version_deleted):
+            action_list.append(transact_put(model["table_version_name"], child))
+            child_count_relinked += 1
+
+    stamp_set = {int(version["time_stamp"]) for version in versions}
     if time_stamp == max(stamp_set):
         stamp_set.discard(time_stamp)
         version_latest_after = version_get(model, obj["obj_id"], max(stamp_set))
         action_list.extend(head_sync_action_list(model, obj, version_latest_after))
     transact_run(action_list)
-    return resp_ok()
+    return resp_ok({"child_count_relinked": child_count_relinked})
+
+
+def child_relink_list_build(versions, version_deleted):
+    """the versions whose parent entry points at the deleted version, with
+    that entry rewritten to point at the deleted version's own parent (the
+    entry keeps its change_log etc, only parent_id changes); when the deleted
+    version has no parent, the child ends up with no parent either."""
+    stamp_deleted = str(int(version_deleted["time_stamp"]))
+    parent_list_deleted = version_deleted["parent_list"]
+    child_list = []
+    for child in versions:
+        if int(child["time_stamp"]) == int(version_deleted["time_stamp"]):
+            continue
+        parent_list_child = child["parent_list"]
+        if not parent_list_child or parent_list_child[0]["parent_id"] != stamp_deleted:
+            continue
+        if parent_list_deleted:
+            entry = dict(parent_list_child[0])
+            entry["parent_id"] = parent_list_deleted[0]["parent_id"]
+            child["parent_list"] = [entry]
+        else:
+            child["parent_list"] = []
+        child_list.append(child)
+    return child_list
 
 
 # --------------------------------------------------- relationship integration

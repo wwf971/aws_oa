@@ -19,7 +19,7 @@
 #     timeline  timeline model: versions along the timeline (automatic and
 #               explicit parent entries incl. empty = no parent, range
 #               query, duplicate time stamp refusal, time point move,
-#               implicit HEAD), permanent removal
+#               implicit HEAD, delete with parent relink), permanent removal
 #     rel       relationships between objects: automatic versioning of both
 #               sides, per-side in-place variant (is_..._version_new false),
 #               rel-head rows following the host HEAD, guest version pinning
@@ -484,6 +484,14 @@ def test_dag_flow(call, user_id):
 
     # ------------------------------------- version delete updates the children
     # after the reparent above, v2 is parent of v3 (base) and of v4 (merge)
+    response = call(
+        "DELETE", f"/api/obj/{obj_id}/version/{v2}",
+        query={**query, "is_parent_relinked": "true"},
+    )
+    check(
+        response["code"] < 0,
+        f"is_parent_relinked (a timeline option) is refused by the dag model: {response}",
+    )
     response = call("DELETE", f"/api/obj/{obj_id}/version/{v2}", query=query)
     check(response["code"] == 0, f"version 2 deletion succeeds: {response}")
     check(
@@ -770,6 +778,50 @@ def test_timeline_flow(call, user_id):
         response["code"] < 0,
         f"deleting the only remaining version is refused: {response}",
     )
+
+    # ------------------------- delete with parent relink (backup chain use)
+    # chain a <- b <- c by automatic parents; deleting the middle with
+    # is_parent_relinked=true reconnects c to a, deleting the (parentless)
+    # start disconnects c, both in the delete's own transaction
+    ts_a = time_stamp_single
+    ts_b = ts_a + MINUTE_MS
+    ts_c = ts_a + 2 * MINUTE_MS
+    response = call(
+        "POST", f"/api/obj/{obj_single}/version",
+        {"data": data[1], "time_stamp": ts_b}, query,
+    )
+    check(response["code"] == 0, f"chain version b creation succeeds: {response}")
+    response = call(
+        "POST", f"/api/obj/{obj_single}/version",
+        {"data": data[2], "time_stamp": ts_c, "change_log": "from b"}, query,
+    )
+    check(response["code"] == 0, f"chain version c creation succeeds: {response}")
+    response = call(
+        "DELETE", f"/api/obj/{obj_single}/version/{ts_b}",
+        query={**query, "is_parent_relinked": "true"},
+    )
+    check(
+        response["code"] == 0 and response["data"]["child_count_relinked"] == 1,
+        f"deleting the middle of the chain relinked its child: {response}",
+    )
+    response = call("GET", f"/api/obj/{obj_single}/version/{ts_c}", query=query)
+    check(
+        response["data"]["version"]["parent_list"][0]["parent_id"] == str(ts_a)
+        and response["data"]["version"]["parent_list"][0]["change_log"] == "from b",
+        "the child now points at the deleted version's parent, keeping its "
+        f"own entry fields: {response['data']['version']['parent_list']}",
+    )
+    response = call(
+        "DELETE", f"/api/obj/{obj_single}/version/{ts_a}",
+        query={**query, "is_parent_relinked": "true"},
+    )
+    check(response["code"] == 0, f"deleting the chain start succeeds: {response}")
+    response = call("GET", f"/api/obj/{obj_single}/version/{ts_c}", query=query)
+    check(
+        response["data"]["version"]["parent_list"] == [],
+        "the deleted version had no parent, so the child has none now",
+    )
+
     response = call(
         "DELETE", f"/api/obj/{obj_single}", query={**query, "permanent": "true"}
     )

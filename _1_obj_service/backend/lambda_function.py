@@ -85,6 +85,7 @@
 # (e.g. +09:00 -> 540).
 
 import os
+import traceback
 
 from boto3.dynamodb.conditions import Key
 
@@ -144,6 +145,23 @@ user_id_cache = {}
 
 
 def lambda_handler(event, context):
+    """every answer of this service is {code, message, data} and nothing
+    else at the top level. what a route did not foresee (a field of a wrong
+    type, an aws call that failed) is answered in that shape too, with http
+    500, instead of the error shape of the lambda runtime."""
+    try:
+        return request_handle(event, context)
+    except ApiError as error:
+        return resp(error.http_status, error.code, message=error.message)
+    except Exception as error:  # noqa: BLE001
+        traceback.print_exc()
+        return resp(
+            500, -1,
+            message=f"the service failed unexpectedly ({type(error).__name__})",
+        )
+
+
+def request_handle(event, context):
     method = event["requestContext"]["http"]["method"]
     path = event["rawPath"]
     claims = event["requestContext"]["authorizer"]["jwt"]["claims"]

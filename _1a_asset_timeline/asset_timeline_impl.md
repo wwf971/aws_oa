@@ -1,6 +1,6 @@
 # asset timeline implementation plan
 
-An extension of the asset service (`../_1_asset_service`): assets can be collected into **timelines**, list-like structures where every collected asset sits at one time point. Timeline data lives in dynamodb, the api runs in lambda behind api gateway, and login reuses the cognito user pool of `../_0_auth_cognito`. No frontend yet: clients call the http api endpoint directly with a cognito jwt.
+An extension of the asset service (`../_doc_page_asset`): assets can be collected into **timelines**, list-like structures where every collected asset sits at one time point. Timeline data lives in dynamodb, the api runs in lambda behind api gateway, and login reuses the cognito user pool of `../_0_auth_cognito`. No frontend yet: clients call the http api endpoint directly with a cognito jwt.
 
 ```text
 client (jwt in Authorization header)
@@ -99,7 +99,7 @@ All responses use `{code, data, message}`; code 0 = success, code < 0 = failure.
 
 Since the time stamp is part of the sort key, a time point change is internally put-new-entry + delete-old-entry.
 
-Deleting an asset in `_1_asset_service` also removes that asset from every timeline that collects it. that write is one dynamodb transaction covering the asset-node rows and the collect entries (`gsi_asset_id` locates them); if any collect-entry delete fails, the asset delete is rolled back too. this service's own `DELETE /api/timeline/{id}/asset/{asset_id}` only removes from one timeline and does not delete the asset.
+Deleting an asset in `_doc_page_asset` also removes that asset from every timeline that collects it. that write is one dynamodb transaction covering the asset-node rows and the collect entries (`gsi_asset_id` locates them); if any collect-entry delete fails, the asset delete is rolled back too. this service's own `DELETE /api/timeline/{id}/asset/{asset_id}` only removes from one timeline and does not delete the asset.
 
 ## Scripts
 
@@ -126,7 +126,7 @@ backend (default)
      (timeline tables/role/lambda, plus a temp asset-node table and
      asset lambda wired to those tables; suspended if same-name
      resources exist). the temp asset lambda reads the deployed asset
-     bucket name from _1_asset_service/config_gen.yaml
+     bucket name from _doc_page_asset/config_gen.yaml
   -> run the whole api flow through the temp timeline lambda, then the
      asset-delete flow: an asset collected by two timelines is removed
      from both in one transaction; a denied collect-entry delete rolls
@@ -208,4 +208,4 @@ notes:
 
 - `iam:PassRole` lets the deployer attach the role to the lambda (both the deployed one and temp ones from test.py).
 - api gateway v2 has no fine-grained action names; access is controlled by http verb on the `apigateway:*` arn space.
-- permissions of `_0_auth_cognito` (cognito + user table) are documented in `../_0_auth_cognito/test_cognito_impl.md`.
+- permissions of `_0_auth_cognito` (cognito + user table) are documented in `../_0_auth_cognito/auth_cognito_impl.md`.

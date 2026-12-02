@@ -228,7 +228,7 @@ test.py
 ## AWS Config
 
 IAM permissions should be properly set so that ensurement of aws architecture can succeed.
-Three roles, each needing its own permissions. `<prefix>` and `<account-id>` are filled the same way as described in `../_1_asset_service/asset_service_impl.md#aws-permission-settings-for-the-deploying-iam-user`.
+Three roles, each needing its own permissions. `<prefix>` and `<account-id>` are filled the same way as described in `../_doc_page_asset/doc_page_asset_impl.md#aws-permission-settings-for-the-deploying-iam-user`.
 
 | role | held by | permissions |
 |---|---|---|

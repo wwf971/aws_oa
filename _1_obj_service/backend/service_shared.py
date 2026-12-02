@@ -69,7 +69,13 @@ def body_parse(event):
         raw = base64.b64decode(raw).decode()
     # version data is arbitrary json; floats must become Decimal, the only
     # number type the dynamodb resource layer accepts
-    return json.loads(raw, parse_float=Decimal)
+    try:
+        body = json.loads(raw, parse_float=Decimal)
+    except ValueError:
+        raise ApiError(-1, "the request body is not json")
+    if not isinstance(body, dict):
+        raise ApiError(-1, "the request body is a json object")
+    return body
 
 
 # ---------------------------------------------------------------------- values

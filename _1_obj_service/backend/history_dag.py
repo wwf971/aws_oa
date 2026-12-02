@@ -311,6 +311,12 @@ def api_version_delete(model, obj, version_id, query):
     can not be deleted. the deleted version's entries disappear from the
     parent_list of every child version, in the SAME transaction as the
     delete."""
+    if query.get("is_parent_relinked") is not None:
+        raise ApiError(
+            -1,
+            "is_parent_relinked belongs to the timeline model; the dag model "
+            "always removes the deleted version's entries from its children",
+        )
     versions = version_list_all(model, obj["obj_id"])
     versions_by_id = {version["version_id"]: version for version in versions}
     if version_id not in versions_by_id:
