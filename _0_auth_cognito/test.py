@@ -4,7 +4,19 @@
 #
 #   rule        no aws: the MFA rule every service applies
 #               (user_identity_util.mfa_access_get / mfa_refusal_get): the
-#               profile row and the auth_time of a token -> served or refused
+#               profile row and the auth_time of a token -> served or refused;
+#               a session another identity provider signed in
+#   allowance   no aws: what an account is given beside its roles
+#               (user_identity_util.allowance_*): a name and a small mapping
+#               on its profile row, read with the profile, written one at a
+#               time, what does not read refused
+#   signup      no aws: registering (backend/pool_trigger.py over a stand-in of
+#               the pool and the user table in memory): the sign-up policy
+#               applied before an account is made, the confirmation link, the
+#               roles and rows of a confirmed account, an identity of Google
+#               bound to the account of its address in both orders, an
+#               unconfirmed registration dropped, the rows of two identities
+#               of one user
 #   cognito     a temporary user pool: create -> check its settings -> re-ensure
 #   user-table  a temporary user table: the rows of the shared module
 #               /aws_utils/user_identity_util.py, including a user from before
@@ -115,6 +127,7 @@ from aws_utils import (
     check,
     check_count,
     claims_auth_time_ms,
+    claims_is_federated,
     denied_report,
     lambda_delete,
     lambda_log_group_delete,
@@ -158,8 +171,8 @@ from ensure_user_table import GSI_AUTH_ID, user_table_ensure
 
 # the flow items of the account test; 'account' selects all of them
 FLOW_ITEM_LIST = ["public", "me", "refusal", "format", "admin"]
-ITEM_LIST = ["rule", "cognito", "user-table", "account"] + FLOW_ITEM_LIST
-ITEM_LIST_DEFAULT = ["rule", "cognito", "user-table", "account"]
+ITEM_LIST = ["rule", "allowance", "signup", "cognito", "user-table", "account"] + FLOW_ITEM_LIST
+ITEM_LIST_DEFAULT = ["rule", "allowance", "signup", "cognito", "user-table", "account"]
 
 # the temp lambda after its role policy was rewritten for the names of the
 # run (/doc/aws_oa_impl.md#iam-propagation): the rewritten policy arrives
@@ -207,7 +220,7 @@ ADMIN_ROUTE_LIST = [
     ("POST", "/admin/request/reject"),
 ]
 
-# the fields of a user of the contract; GET /me adds mfaAccess
+# the fields of a user of the contract; GET /me adds mfaAccess and isSessionFederated
 USER_FIELD_LIST = [
     "userId", "userName", "name", "email", "status", "groupList", "isAdmin", "isMfaEnabled",
     "isMfaRequired", "timeMfaRequired", "cognitoStatus", "timeCreated", "identityList",
@@ -236,6 +249,10 @@ def test_run(args):
 
     if "rule" in item_list:
         test_rule()
+    if "allowance" in item_list:
+        test_allowance()
+    if "signup" in item_list:
+        test_signup()
     if "cognito" in item_list or flow_item_list:
         test_pool_items(config, names, "cognito" in item_list, flow_item_list)
     if "user-table" in item_list:
@@ -345,7 +362,7 @@ def temp_pool_ensure(cognito, pool_config):
         action_also_list=MFA_ACTION_LIST,
     )
     resource_servers_ensure(cognito, pool_id, pool_config.get("resource_servers", []))
-    client_ids = app_clients_ensure(cognito, pool_id, pool_config.get("app_clients", {}))
+    client_ids, _client_federated_ids = app_clients_ensure(cognito, pool_id, pool_config.get("app_clients", {}))
     public_signup_ensure(cognito, pool_id, pool_config)
     groups_ensure(cognito, pool_id, pool_config.get("groups", []))
     if "domain" in pool_config:
@@ -363,7 +380,7 @@ def test_cognito(cognito, pool_config, pool):
     pool_desc = cognito.describe_user_pool(UserPoolId=pool_id)["UserPool"]
     check(
         pool_desc["AdminCreateUserConfig"]["AllowAdminCreateUserOnly"] is True,
-        "accounts are created by an administrator only (no self sign-up)",
+        "a pool without the trigger of the account service takes no registration, whatever its config says",
     )
     if pool["is_mfa_set"]:
         check(pool_desc.get("MfaConfiguration") == "OPTIONAL", "MFA of the pool is optional")
@@ -422,7 +439,7 @@ def test_cognito(cognito, pool_config, pool):
 
     step("cognito: re-ensure changes nothing")
     pool_id_again = user_pool_ensure(cognito, pool_config)
-    client_ids_again = app_clients_ensure(cognito, pool_id, pool_config.get("app_clients", {}))
+    client_ids_again, _client_federated_ids = app_clients_ensure(cognito, pool_id, pool_config.get("app_clients", {}))
     groups_ensure(cognito, pool_id, pool_config.get("groups", []))
     check(pool_id_again == pool_id, "re-ensure keeps the same user pool")
     check(client_ids_again == pool["client_ids"], "re-ensure keeps the same app clients")
@@ -439,6 +456,321 @@ def test_cognito(cognito, pool_config, pool):
 
 
 # ------------------------------------------------------------------ item: rule
+
+
+# ---------------------------------------------------------------- item: signup
+
+USER_TABLE_MEMORY = "user-table-memory"
+# the addresses check_deploy.py registers throwaway accounts with (--clean removes them)
+SIGN_UP_SIMULATOR_DOMAIN = "@simulator.amazonses.com"
+
+
+class PoolFake:
+    """the user pool as backend/pool_trigger.py is handed it (the functions
+    of backend/user_pool.py), in memory."""
+
+    def __init__(self, group_list):
+        self.user_by_name = {}
+        self.group_set = set(group_list)
+        self.group_list_by_name = {}
+        self.link_list = []
+        self.sub_count = 0
+
+    def _user_make(self, username, email, name, status, is_email_verified):
+        self.sub_count += 1
+        self.user_by_name[username] = {
+            "username": username, "sub": f"sub-{self.sub_count:04d}", "email": email, "name": name, "status": status,
+            "is_enabled": True, "is_email_verified": is_email_verified, "is_mfa_enabled": False,
+        }
+        return dict(self.user_by_name[username])
+
+    def sign_up(self, username, email):
+        """what the pool does after its trigger let a registration by password through."""
+        return self._user_make(username, email, "", "UNCONFIRMED", False)
+
+    def confirm(self, username):
+        self.user_by_name[username].update(status="CONFIRMED", is_email_verified=True)
+        return dict(self.user_by_name[username])
+
+    def user_get(self, username):
+        user = self.user_by_name.get(username)
+        return dict(user) if user else None
+
+    def user_create_confirmed(self, username, email, name):
+        return self._user_make(username, email, name, "CONFIRMED", True)
+
+    def user_delete(self, username):
+        del self.user_by_name[username]
+
+    def user_group_add(self, username, group_name):
+        if group_name not in self.group_set:
+            raise ValueError(f"no group {group_name}")
+        self.group_list_by_name.setdefault(username, []).append(group_name)
+
+    def provider_link(self, username, provider_name, provider_user_id):
+        if (username, provider_name, provider_user_id) not in self.link_list:
+            self.link_list.append((username, provider_name, provider_user_id))
+
+
+def test_allowance():
+    """the allowances of an account, of the shared module: what an account
+    admin gave it beside its roles, kept on its profile row."""
+    step("allowance: what an account is given beside its roles (user_identity_util, the user table in memory)")
+    from aws_utils import allowance_name_read, allowance_parse, allowance_set, allowance_value_read, profile_get, user_ensure
+    from aws_utils.dynamo_memory_util import DynamoMemory, user_table_make
+
+    dynamodb = DynamoMemory()
+    user_table_make(dynamodb, USER_TABLE_MEMORY)
+    profile, _is_created = user_ensure(dynamodb, USER_TABLE_MEMORY, "cognito", "sub-allowance", username="ada@example.com", email="ada@example.com")
+    user_id = profile["user_id"]
+    check(profile_get(dynamodb, USER_TABLE_MEMORY, user_id)["allowance"] == {}, "a profile row without allowances (every row from before): none")
+    held = allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, "template/*", {"instanceCountMax": 3})
+    check(held == {"template/*": {"instanceCountMax": 3}}, "an allowance is a name and a small mapping")
+    allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, "template/w6x0abc", {"isAllowed": True, "instanceCountMax": 5})
+    profile = profile_get(dynamodb, USER_TABLE_MEMORY, user_id)
+    check(
+        profile["allowance"] == {"template/*": {"instanceCountMax": 3}, "template/w6x0abc": {"isAllowed": True, "instanceCountMax": 5}},
+        "a service reads the allowances with the profile it reads for every request",
+    )
+    check(profile["status"] == "active" and profile["username"] == "ada@example.com", "the rest of the profile is as it was")
+    allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, "template/*", {"isAllowed": False})
+    held = allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, "template/w6x0abc", None)
+    check(held == {"template/*": {"isAllowed": False}}, "one is written again, one taken away: the others stay")
+    check(allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, "template/none", None) == held, "taking away what is not there changes nothing")
+    for name, value, text in [
+        ("Template/X", {}, "a name with a capital letter"),
+        ("", {}, "an empty name"),
+        ("template/*", ["isAllowed"], "a value that is no mapping"),
+        ("template/*", {"is allowed": True}, "a key that is no word"),
+        ("template/*", {"limit": {"deep": 1}}, "a mapping inside a value"),
+        ("template/*", {"note": "x" * 201}, "a text longer than a short one"),
+    ]:
+        try:
+            allowance_set(dynamodb, USER_TABLE_MEMORY, user_id, name, value)
+            refused = False
+        except ValueError:
+            refused = True
+        check(refused, f"{text}: refused, nothing written")
+    check(profile_get(dynamodb, USER_TABLE_MEMORY, user_id)["allowance"] == held, "after the refusals the allowances are as they were")
+    try:
+        allowance_set(dynamodb, USER_TABLE_MEMORY, "nobody0000000000", "template/*", {})
+        refused = False
+    except KeyError:
+        refused = True
+    check(refused, "an allowance of a user the table has not: no such user")
+    check(allowance_parse("{not json") == {} and allowance_parse('["a"]') == {} and allowance_parse('{"a": 1, "b": {"k": true}}') == {"b": {"k": True}}, "a text that does not read gives nothing: a service never guesses that an account was given something")
+    check(allowance_name_read("template/w6x0abc") == "template/w6x0abc" and allowance_value_read({"isAllowed": True, "instanceCountMax": 0, "note": "trial"}) == {"isAllowed": True, "instanceCountMax": 0, "note": "trial"}, "a name and a value that read are answered as they are")
+
+
+def test_signup():
+    """registering, decided by backend/pool_trigger.py: the events are those
+    the pool sends its trigger, the pool and the user table are in memory."""
+    dir_self = Path(__file__).resolve().parent
+    for dir_module in (dir_self.parent / "aws_utils", dir_self / "backend"):
+        if str(dir_module) not in sys.path:
+            sys.path.append(str(dir_module))
+    from pool_trigger import PoolTrigger, TriggerRefusal, link_build, provider_parse
+
+    from aws_utils import AUTH_SYSTEM_GOOGLE, COUNTER_SIGN_UP, counter_get, identity_link, user_id_find
+    from aws_utils.dynamo_memory_util import DynamoMemory, user_table_make
+
+    dynamodb = DynamoMemory()
+    user_table_make(dynamodb, USER_TABLE_MEMORY)
+    pool = PoolFake(["doc-page-user", "doc-storage"])
+    state = {"policy": None}
+    log_list = []
+    url_center, url_local = "https://center.example.com/", "http://localhost:45206/"
+    trigger = PoolTrigger(
+        pool, dynamodb, USER_TABLE_MEMORY, lambda: state["policy"],
+        {"returnUrlList": [url_center, url_local], "wayAvailableList": ["password", "google"], "serviceLabel": "the center"},
+        log=lambda action, **detail: log_list.append((action, detail)),
+    )
+
+    def event_build(source, user_name, attribute_dict=None, client_metadata=None):
+        request = {"userAttributes": dict(attribute_dict or {})}
+        if source.startswith("CustomMessage"):
+            request.update(codeParameter="{####}", usernameParameter=None, clientMetadata=client_metadata)
+        elif client_metadata is not None:
+            request["clientMetadata"] = client_metadata
+        return {"triggerSource": source, "userName": user_name, "callerContext": {"clientId": "client-doc"}, "request": request, "response": {}}
+
+    def refusal_get(source, user_name, attribute_dict=None, client_metadata=None):
+        try:
+            trigger.handle(event_build(source, user_name, attribute_dict, client_metadata))
+        except TriggerRefusal as error:
+            return error.reason, str(error)
+        return None, ""
+
+    def rows_get(username):
+        """(user id, the identities of that user by auth system) of an account of the pool."""
+        user_id = user_id_find(dynamodb, USER_TABLE_MEMORY, f"cognito#{pool.user_by_name[username]['sub']}")
+        item_list = dynamodb.query(TableName=USER_TABLE_MEMORY, KeyConditionExpression="user_id = :user_id", ExpressionAttributeValues={":user_id": {"S": user_id}})["Items"]
+        return user_id, {item["auth_system_type"]["S"]: item for item in item_list if "auth_system_type" in item}, next(item for item in item_list if item["auth_id"]["S"] == "profile")
+
+    google = lambda sub, email, is_verified="true", name="": event_build("PreSignUp_ExternalProvider", f"Google_{sub}", {"email": email, "email_verified": is_verified, "name": name})
+
+    step("signup: the policy decides before an account is made")
+    check(refusal_get("PreSignUp_SignUp", "one@example.com", {"email": "one@example.com"})[0] == "notOffered", "a deployment that says nothing is closed: nobody registers")
+    state["policy"] = {"mode": "allowList", "wayList": ["password", "google"], "allowList": ["one@example.com", "@team.example.org"], "roleList": ["doc-page-user", "no-such-group"]}
+    event = trigger.handle(event_build("PreSignUp_SignUp", "one@example.com", {"email": "one@example.com"}))
+    check(event["response"] == {"autoConfirmUser": False, "autoVerifyEmail": False}, "an address on the allow list registers; it is confirmed by its link, never by the trigger")
+    reason, text = refusal_get("PreSignUp_SignUp", "two@example.com", {"email": "two@example.com"})
+    check(reason == "notListed" and text.startswith("signUpRefused:notListed "), "an address that is not on it is refused, with a word a page reads")
+    check(refusal_get("PreSignUp_SignUp", "someone", {"email": "one@example.com"})[0] == "userNameNotEmail", "the user name of a registration is its email")
+    check(refusal_get("PreSignUp_SignUp", "One@example.com", {"email": "One@example.com"})[0] == "userNameNotEmail", "in lower case: one account per address, whatever way in")
+    check(trigger.handle(event_build("PreSignUp_AdminCreateUser", "anyone", {"email": "two@example.com"}))["response"] == {}, "an account an admin issues is not the policy's to decide")
+    trigger.setting["wayAvailableList"] = ["password"]
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_1", {"email": "one@example.com", "email_verified": "true"})[0] == "wayNotOffered", "a way the deployment has not is refused")
+    trigger.setting["wayAvailableList"] = ["password", "google"]
+
+    step("signup: the confirmation email is a link back to the page")
+    event = trigger.handle(event_build("CustomMessage_SignUp", "one+tag@example.com", client_metadata={"returnUrl": url_local}))
+    link = f"{url_local}?auth=cognito.confirm&client=client-doc&user=one%2Btag%40example.com&code={{####}}"
+    check(link in event["response"]["emailMessage"] and event["response"]["emailSubject"] == "Confirm your email", "the link leads to the page that asked, with the client, the user name and the place of the code")
+    check(event["response"]["emailMessage"].count("{####}") == 2 and "the center" in event["response"]["emailMessage"], "the pool finds the place of its code; the email says where the person registered")
+    event = trigger.handle(event_build("CustomMessage_ResendCode", "one@example.com", client_metadata={"returnUrl": "https://elsewhere.example.net/"}))
+    check(f'href="{url_center}?auth=' in event["response"]["emailMessage"], "an address the deployment does not list is never linked: the first listed one is")
+    check(f'href="{url_center}?auth=' in trigger.handle(event_build("CustomMessage_SignUp", "one@example.com"))["response"]["emailMessage"], "a page that asked for none gets the first one too")
+    check(link_build("https://a.example/?portal=x", "c", "u", "{####}") == "https://a.example/?portal=x&auth=cognito.confirm&client=c&user=u&code={####}", "an address with a query keeps it")
+    check(trigger.handle(event_build("CustomMessage_ForgotPassword", "one@example.com"))["response"] == {}, "the other messages of the pool are left as they are")
+    trigger.setting["returnUrlList"] = []
+    check(trigger.handle(event_build("CustomMessage_SignUp", "one@example.com"))["response"] == {}, "without an address to lead to, the message of the pool is left too")
+    trigger.setting["returnUrlList"] = [url_center, url_local]
+
+    step("signup: a confirmed account gets its roles and its rows")
+    user = pool.sign_up("one@example.com", "one@example.com")
+    check(user_id_find(dynamodb, USER_TABLE_MEMORY, f"cognito#{user['sub']}") is None, "an unconfirmed registration is no user yet")
+    user = pool.confirm("one@example.com")
+    trigger.handle(event_build("PostConfirmation_ConfirmSignUp", "one@example.com", {"sub": user["sub"], "email": "one@example.com"}))
+    user_id_one, identity_by_system, profile = rows_get("one@example.com")
+    check(pool.group_list_by_name["one@example.com"] == ["doc-page-user"], "the roles of the policy are given, as groups of the pool")
+    check(any(action == "sign-up role not given" and detail["role"] == "no-such-group" for action, detail in log_list), "a role the pool has no group for is said, and the account is made without it")
+    check(profile["origin"]["S"] == "signup" and profile["status"]["S"] == "active" and list(identity_by_system) == ["cognito"], "it has its profile (origin signup) and its identity in the user table")
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == 1, "and is counted")
+    trigger.handle(event_build("PostConfirmation_ConfirmSignUp", "one@example.com", {"sub": user["sub"], "email": "one@example.com"}))
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == 1 and rows_get("one@example.com")[0] == user_id_one, "confirmed twice, it is one user counted once")
+    check(trigger.handle(event_build("PostConfirmation_ConfirmForgotPassword", "one@example.com", {"sub": user["sub"]}))["response"] == {}, "a password chosen anew is no registration")
+
+    step("signup: registered by password, then Google of the same address: the same user")
+    state["policy"] = dict(state["policy"], mode="closed")
+    check(provider_parse("Google_1234") == ({"name": "Google", "way": "google", "authSystemType": "google", "label": "Google"}, "1234") and provider_parse("Elsewhere_1")[0] is None, "the identity is read from the user name the pool gives it")
+    trigger.handle(google("g-one", "One@Example.com"))
+    user_id, identity_by_system, _profile = rows_get("one@example.com")
+    check(pool.link_list == [("one@example.com", "Google", "g-one")], "the identity is bound to the account of its address in the pool: a sign-in with Google is a sign-in to it")
+    check(user_id == user_id_one and sorted(identity_by_system) == ["cognito", "google"], "the user table has both identities under the one user id")
+    check(identity_by_system["google"]["user_id_from_auth"]["S"] == "g-one" and identity_by_system["google"]["via"]["S"] == "cognito", "the Google identity says the auth system that holds its binding")
+    check(len(pool.user_by_name) == 1 and counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == 1, "no second account is made, and this is no registration: the closed policy does not refuse it")
+    trigger.handle(google("g-one", "one@example.com"))
+    check(len(pool.link_list) == 1 and len(rows_get("one@example.com")[1]) == 2, "asked twice (the pool tries its trigger again), nothing is doubled")
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-other", {"email": "one@example.com", "email_verified": "false"})[0] == "emailNotVerified", "a provider that does not vouch for the address binds nothing")
+    check(refusal_get("PreSignUp_ExternalProvider", "Elsewhere_1", {"email": "one@example.com", "email_verified": "true"})[0] == "providerUnknown", "nor a provider the service does not know")
+    pool.user_by_name["one@example.com"]["is_enabled"] = False
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-two", {"email": "one@example.com", "email_verified": "true"})[0] == "accountDisabled", "a disabled account takes no new way in")
+    pool.user_by_name["one@example.com"]["is_enabled"] = True
+
+    step("signup: registered with Google first: an account of the pool is made for it")
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-new", {"email": "new@team.example.org", "email_verified": "true"})[0] == "notOffered", "a first sign-in with Google is a registration: the closed policy refuses it")
+    state["policy"] = dict(state["policy"], mode="allowList")
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-new", {"email": "new@elsewhere.example.net", "email_verified": "true"})[0] == "notListed", "and the allow list an address that is not on it")
+    trigger.handle(google("g-new", "new@team.example.org", name="New Person"))
+    made = pool.user_by_name["new@team.example.org"]
+    user_id_new, identity_by_system, profile = rows_get("new@team.example.org")
+    check(made["status"] == "CONFIRMED" and made["is_email_verified"] and made["name"] == "New Person", "the account is a full one: its user name is the address, which Google vouched for")
+    check(pool.group_list_by_name["new@team.example.org"] == ["doc-page-user"] and profile["origin"]["S"] == "signup", "with the roles of the policy, and its rows")
+    check(sorted(identity_by_system) == ["cognito", "google"] and ("new@team.example.org", "Google", "g-new") in pool.link_list, "Google is bound to it")
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == 2, "it is counted as a registration")
+    check(refusal_get("PreSignUp_SignUp", "new@team.example.org", {"email": "new@team.example.org"})[0] is None, "registering the same address by password is the policy's to allow; the pool then refuses the user name as taken, and the page offers to sign in")
+
+    step("signup: a registration by password nobody confirmed proves nothing")
+    stranger = pool.sign_up("late@team.example.org", "late@team.example.org")
+    trigger.handle(google("g-late", "late@team.example.org"))
+    user_now = pool.user_by_name["late@team.example.org"]
+    check(user_now["sub"] != stranger["sub"] and user_now["status"] == "CONFIRMED", "Google vouches for the address: the unconfirmed registration is dropped and the account made anew, so the password a stranger chose opens nothing")
+    check(any(action == "sign-up unconfirmed dropped" for action, _detail in log_list) and rows_get("late@team.example.org")[1]["google"]["user_id_from_auth"]["S"] == "g-late", "it is said in the log, and Google is bound to the new account")
+
+    step("signup: one identity belongs to one user")
+    check(identity_link(dynamodb, USER_TABLE_MEMORY, user_id_new, AUTH_SYSTEM_GOOGLE, "g-one") == "taken", "an identity bound to another user is not bound again")
+    check(identity_link(dynamodb, USER_TABLE_MEMORY, user_id_one, AUTH_SYSTEM_GOOGLE, "g-one") == "already", "bound to this user already, it is left as it is")
+    check(identity_link(dynamodb, USER_TABLE_MEMORY, user_id_one, "clerk", "user_2abc", via="") == "linked" and user_id_find(dynamodb, USER_TABLE_MEMORY, "clerk#user_2abc") == user_id_one, "an identity of another auth system is bound the same way: the user id does not change")
+
+    step("signup: open, with a cap")
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == 3, "three accounts registered so far, by a password or with Google")
+    state["policy"] = {"mode": "open", "wayList": ["password"], "accountCountMax": 4, "roleList": []}
+    check(refusal_get("PreSignUp_SignUp", "anybody@elsewhere.example.net", {"email": "anybody@elsewhere.example.net"})[0] is None, "below the cap anybody registers")
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-x", {"email": "x@elsewhere.example.net", "email_verified": "true"})[0] == "wayNotOffered", "in the ways the policy names only")
+    state["policy"]["accountCountMax"] = 3
+    check(refusal_get("PreSignUp_SignUp", "anybody@elsewhere.example.net", {"email": "anybody@elsewhere.example.net"})[0] == "full", "at the cap nobody does")
+
+    step("signup: a named policy, for the people of one application")
+    pool.group_set.update(["product-cv", "product-beta"])
+    state["policy"] = {
+        "mode": "allowList", "wayList": ["password", "google"], "allowList": ["one@example.com"], "roleList": ["doc-page-user"],
+        "policyByName": {
+            "cv": {"mode": "allowList", "wayList": ["password", "google"], "allowList": ["@app.example.org", "one@example.com"], "roleList": ["product-cv", "doc-storage"]},
+            "beta": {"mode": "open", "wayList": ["password"], "accountCountMax": 1, "roleList": ["product-beta"]},
+        },
+    }
+    ann = "ann@app.example.org"
+    count_general = counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP)
+    check(refusal_get("PreSignUp_SignUp", ann, {"email": ann})[0] == "notListed", "a page that names no policy registers under the general one: an address only the application lists is refused there")
+    check(refusal_get("PreSignUp_SignUp", ann, {"email": ann}, {"policy": "cv"})[0] is None, "the page of the application names its policy: that policy decides")
+    check(refusal_get("PreSignUp_SignUp", ann, {"email": ann}, {"policy": "nope"})[0] == "policyUnknown" and refusal_get("PreSignUp_SignUp", ann, {"email": ann}, {"policy": "Not A Name"})[0] == "policyUnknown", "a policy the deployment has not refuses, whatever a page says")
+    check(refusal_get("PreSignUp_SignUp", "x@elsewhere.example.net", {"email": "x@elsewhere.example.net"}, {"policy": "cv"})[0] == "notListed", "an address the named policy does not list is refused under it")
+    user = pool.sign_up(ann, ann)
+    user = pool.confirm(ann)
+    trigger.handle(event_build("PostConfirmation_ConfirmSignUp", ann, {"sub": user["sub"], "email": ann}))
+    _user_id, _identity, profile = rows_get(ann)
+    check(pool.group_list_by_name.get(ann, []) == [] and profile["status"]["S"] == "active", "confirmed, the account has its rows and NO role of the general policy: it is no account of the management center")
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == count_general, "and is not counted under the general policy")
+    # an address BOTH policies list, registering at the page of the application
+    state["policy"]["allowList"].append("both@example.com")
+    state["policy"]["policyByName"]["cv"]["allowList"].append("both@example.com")
+    trigger.handle(event_build("PreSignUp_SignUp", "both@example.com", {"email": "both@example.com"}, {"policy": "cv"}))
+    user = pool.sign_up("both@example.com", "both@example.com")
+    user = pool.confirm("both@example.com")
+    trigger.handle(event_build("PostConfirmation_ConfirmSignUp", "both@example.com", {"sub": user["sub"], "email": "both@example.com"}))
+    check(pool.group_list_by_name.get("both@example.com", []) == [], "an address the general policy lists too is given nothing of it when it registered for the application: the policy it registered under decides, not the lists it is on")
+    trigger.handle(event_build("PreSignUp_SignUp", "plain@example.com", {"email": "plain@example.com"})) if state["policy"]["allowList"].append("plain@example.com") is None else None
+    user = pool.sign_up("plain@example.com", "plain@example.com")
+    user = pool.confirm("plain@example.com")
+    trigger.handle(event_build("PostConfirmation_ConfirmSignUp", "plain@example.com", {"sub": user["sub"], "email": "plain@example.com"}))
+    check(pool.group_list_by_name.get("plain@example.com", []) == ["doc-page-user"] and counter_get(dynamodb, USER_TABLE_MEMORY, COUNTER_SIGN_UP) == count_general + 1, "registered at a page that names no policy, it is an account of the general one, as ever")
+    check(dynamodb.get_item(TableName=USER_TABLE_MEMORY, Key={"user_id": {"S": "signup#both@example.com"}, "auth_id": {"S": "pending"}}).get("Item") is None, "what was kept of a registration until its confirmation is gone after it")
+    taken = trigger.policy_take(ann, ann, "cv", [])
+    check(taken == {"policy": "cv", "roleList": ["doc-storage", "product-cv"], "roleGivenList": ["doc-storage", "product-cv"]} and pool.group_list_by_name[ann] == ["doc-storage", "product-cv"], "signed in, it takes the policy: the roles the policy gives")
+    check(counter_get(dynamodb, USER_TABLE_MEMORY, "signup:cv") == 1, "counted under the named policy")
+    check(trigger.policy_take(ann, ann, "cv", ["doc-storage", "product-cv"])["roleGivenList"] == [] and counter_get(dynamodb, USER_TABLE_MEMORY, "signup:cv") == 1, "taken again, nothing is given and nothing counted twice")
+    taken = trigger.policy_take("one@example.com", "one@example.com", "cv", ["doc-page-user", "doc-storage"])
+    check(taken["roleGivenList"] == ["product-cv"] and "product-cv" in pool.group_list_by_name["one@example.com"], "an account that existed before takes it the same way: nobody registers twice, and it keeps what it had")
+
+    def take_refusal(username, policy_name, held_list=()):
+        try:
+            trigger.policy_take(username, username, policy_name, list(held_list))
+        except TriggerRefusal as error:
+            return error.reason
+        return None
+
+    check(take_refusal("new@team.example.org", "cv") == "notListed" and "product-cv" not in pool.group_list_by_name["new@team.example.org"], "an account the policy does not list is given nothing")
+    check(take_refusal(ann, "nope") == "policyUnknown" and take_refusal(ann, "") == "policyUnknown", "a policy that is none gives nothing; the general policy is not taken")
+    check(take_refusal(ann, "beta") is None and take_refusal("one@example.com", "beta") == "full", "an open policy with a cap: as many accounts take it as may")
+    state["policy"]["policyByName"]["cv"]["mode"] = "closed"
+    check(take_refusal("late@team.example.org", "cv") == "notOffered" and take_refusal(ann, "cv", ["doc-storage", "product-cv"]) is None, "a policy closed later gives no more; who holds its roles is not asked again")
+    state["policy"]["policyByName"]["cv"]["mode"] = "allowList"
+    gil = "gil@app.example.org"
+    trigger.handle(google("g-gil", gil))
+    check(pool.user_by_name[gil]["status"] == "CONFIRMED" and pool.group_list_by_name.get(gil, []) == [], "a first sign-in with Google carries no word of the page: let in when ANY policy lets the address in, and given nothing until it takes one")
+    check(refusal_get("PreSignUp_ExternalProvider", "Google_g-none", {"email": "none@elsewhere.example.net", "email_verified": "true"})[0] == "notListed", "an address no policy lets in is refused, with the reason of the general one")
+
+    step("signup: a confirmation link to the way in of a product")
+    url_gate = "https://edge.example.com/abc123/__gate/"
+    trigger.setting["returnUrlPatternList"] = ["https://edge.example.com/*/__gate/"]
+    linked = lambda url: f'href="{url}?auth=' in trigger.handle(event_build("CustomMessage_SignUp", ann, client_metadata={"returnUrl": url}))["response"]["emailMessage"]
+    check(linked(url_gate), "an address a pattern of the deployment covers is linked: the way in of any target")
+    trigger.setting["returnUrlPatternList"] = [{"pattern": "https://edge.example.com/*/__gate/", "label": "an application of this site"}]
+    message = trigger.handle(event_build("CustomMessage_SignUp", ann, client_metadata={"returnUrl": url_gate}))["response"]["emailMessage"]
+    check(f'href="{url_gate}?auth=' in message and "at an application of this site" in message and "the center" not in message, "a pattern may say what the email calls the place: not the management center")
+    check(not linked("https://edge.example.com/abc123/") and not linked("https://edge.example.com/abc123/__gate/more") and not linked("https://edge.example.com/a/b/__gate/") and not linked("https://evil.example.net/abc123/__gate/"), "nothing else of that host is, nor a longer path, nor another host: the first listed page is linked instead")
+
 
 
 def test_rule():
@@ -498,6 +830,26 @@ def test_rule():
             and (refusal is None or isinstance(refusal[2], str) and refusal[2]),
             f"{text} (mfaAccess {access})",
         )
+
+    step("rule: a session another identity provider signed in never passed MFA")
+    federated_list = ["client-google"]
+    profile_required = profile_build(time_required - 60000)
+    claims_google = {"sub": "s", "auth_time": str(second_required + 60), "client_id": "client-google"}
+    claims_direct = dict(claims_google, client_id="client-doc")
+    check(claims_is_federated(claims_google, federated_list) and not claims_is_federated(claims_direct, federated_list), "the app client of a token says how its session signed in")
+    check(not claims_is_federated(claims_google), "a service that knows no such client takes no token for one (it accepts none of them either)")
+    refusal = mfa_refusal_get(profile_required, claims_google, client_id_federated_list=federated_list)
+    check(
+        mfa_access_get(profile_required, claims_google, client_id_federated_list=federated_list) == MFA_ACCESS_SIGN_IN_REQUIRED
+        and refusal[:2] == (-7, "mfaSignInRequired") and "another identity provider" in refusal[2],
+        "of an account that must use MFA it is refused whatever its time: -7 mfaSignInRequired, and why",
+    )
+    check(mfa_refusal_get(profile_required, claims_direct, client_id_federated_list=federated_list) is None, "a session of the same time the pool signed in itself is served")
+    check(mfa_refusal_get(profile_free, claims_google, client_id_federated_list=federated_list) is None, "of an account that need not use MFA it is served")
+    check(
+        mfa_refusal_get(profile_free, claims_google, is_required_by_service=True, client_id_federated_list=federated_list)[:2] == (-8, "mfaSetupRequired"),
+        "where a service asks MFA and the account has no app: -8 mfaSetupRequired first",
+    )
 
 
 # ------------------------------------------------------------ item: user-table
@@ -835,6 +1187,11 @@ def flow_public(ctx):
         "it tells what to sign in with: region, user pool, the doc client",
     )
     check(data["isRegisterRequestOffered"] is True, "it offers requests for an account")
+    check(
+        data["signUp"]["mode"] in ("closed", "allowList", "open") and isinstance(data["signUp"]["wayList"], list)
+        and data["signUp"]["isRequestOffered"] is True and "federated" not in data["auth"],
+        f"it says whether and how a person registers (mode {data['signUp']['mode']}); the pool federates no identity provider",
+    )
 
     step("public: POST /register/request")
     answer = api_call(
@@ -937,12 +1294,12 @@ def flow_me(ctx):
     )
     check(me["isMfaEnabled"] is False, "MFA is not turned on")
     check(
-        me["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": user["sub"]}],
+        me["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": user["sub"], "via": ""}],
         "its one identity is the cognito subject",
     )
     check(bool(TIME_TEXT_PATTERN.match(me["timeCreated"])), f"timeCreated is project time text: {me['timeCreated']}")
     check(
-        sorted(me) == sorted(USER_FIELD_LIST + ["mfaAccess"]),
+        sorted(me) == sorted(USER_FIELD_LIST + ["mfaAccess", "isSessionFederated"]) and me["isSessionFederated"] is False,
         "the user of /me has exactly the fields of the contract (the user, and mfaAccess)",
     )
     check(
@@ -1177,7 +1534,7 @@ def flow_admin_user_create(ctx):
         "the pool holds its email, marked verified",
     )
     check(
-        created["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": pool_user["sub"]}],
+        created["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": pool_user["sub"], "via": ""}],
         "the user table maps its cognito subject to the new user id",
     )
     ctx["created_1"] = created
@@ -1803,6 +2160,12 @@ def deployed_user_temp_list(cognito, name_marker):
     user_raw_list = cognito.list_users(
         UserPoolId=pool_id, Filter=f'username ^= "{name_marker}"'
     )["Users"]
+    # and the accounts check_deploy.py registered: their user name is an address of the
+    # mailbox simulator of aws, which no person registers with
+    user_raw_list += [
+        user_raw for user_raw in cognito.list_users(UserPoolId=pool_id, Filter='username ^= "success+"')["Users"]
+        if user_raw["Username"].endswith(SIGN_UP_SIMULATOR_DOMAIN)
+    ]
     return [(pool_id, table_name, pool_user_parse(user_raw)) for user_raw in user_raw_list]
 
 

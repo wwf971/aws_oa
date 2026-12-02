@@ -1,0 +1,103 @@
+# shared config of the remote backend of react-doc, example layer. authentic
+# values go to config.0.yaml (git-ignored). account-level config (aws
+# credentials, region) lives in /config/config.yaml + config.0.yaml.
+#
+# this sub-project holds what the services of the backend are told ALIKE: who
+# may register, what a new account is given, who each service serves and with
+# which second factor. its ensure script writes the sections below into one
+# table, and every service reads the section it needs from there while it
+# runs: a change here is one script run, and holds everywhere within a minute.
+#
+#   python3 ensure_architect.py          the table, and every section written
+#   python3 ensure_architect.py --show   the sections as the table holds them
+#
+# what a section means: @react-doc/backend_remote/config/doc/README.md; how
+# this sub-project is built: doc_page_config_impl.md.
+
+# unified name prefix of the aws resource instances of THIS sub-project (its
+# table): {prefix}--{resource-name} (/doc/aws_oa.md#sub-project-namespace).
+# lowercase letters, digits and hyphens only, no '--' inside.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-doc-page-config
+
+doc_page_config:
+  # the sections, written into the table as they are (their keys are in the
+  # camelCase of the contract). a list of the authentic layer replaces the
+  # list here whole.
+  section:
+    # who may register by themselves (read by the account service of
+    # /_0_auth_cognito, where the user pool asks before an account is made)
+    signUp:
+      # closed      nobody registers: accounts are issued by an account admin only
+      # allowList   an address on allowList registers; every other one is refused
+      #             before anything is made or sent
+      # open        anybody registers, up to accountCountMax
+      mode: closed
+      # the ways a person may register in. password: an email and a password,
+      # confirmed by a link sent to the email. google: a Google account (only
+      # where the user pool has Google as an identity provider)
+      wayList:
+        - password
+        - google
+      # mode allowList: an address, or every address of a domain ("@" + the domain)
+      allowList:
+        - someone@example.com
+        - "@example.org"
+      # mode open: how many accounts may have registered by themselves; 0: no cap
+      accountCountMax: 200
+      # the roles an account that registered is given (groups of the user pool,
+      # which must exist there: groups of /_0_auth_cognito/config.yaml)
+      roleList:
+        - doc-page-user
+      # named policies: the policy above is the general one, which a page that
+      # names none registers a person under (the management center). a page of an
+      # application names another one (a way in of a product of the deployment
+      # service, /_doc_page_deploy): a whole policy of its own, with the keys
+      # above, and nothing of the general one taken over. its roleList is what
+      # an account is given when it takes the policy, signed in at such a page:
+      # the role of the product (its permission), and every role the pages of the
+      # product need (doc-storage: what its people write is kept at the storage
+      # service). an account that existed before takes it the same way.
+      # written in the authentic layer only (a mapping of this layer would be merged
+      # into the one there, and every deployment would have its example):
+      #
+      #   policyByName:
+      #     example:
+      #       mode: allowList            # closed | allowList | open
+      #       wayList: [password, google]
+      #       allowList: ["@example.org"]
+      #       accountCountMax: 100       # mode open: how many accounts may have taken it
+      #       roleList: [product-example, doc-storage]
+      policyByName: {}
+
+    # who each service of the backend serves: per service and level, the rules
+    # an account satisfies ONE of. a rule is a role the account holds, with or
+    # without MFA: isMfaRequired true says that this role opens the level only
+    # to a session that passed MFA. levels: use (what an account does with its
+    # own things), system (what changes something every account shares; left
+    # out: the rules of use).
+    access:
+      serviceByName:
+        # what a page is built from. kept by whoever runs the backend
+        code:
+          use:
+            - { role: doc-page-manage, isMfaRequired: true }
+        # vaults, doc pages, workspaces. an account that registered keeps its own,
+        # and makes templates of its own workspaces for itself. offering a
+        # template to OTHER accounts changes what they find (level system):
+        # whoever runs the backend
+        vault:
+          use:
+            - { role: doc-page-user }
+            - { role: doc-page-manage, isMfaRequired: true }
+          system:
+            - { role: doc-page-manage, isMfaRequired: true }
+        # deployments. an account that registered places its own; a domain is
+        # attached, and an environment offered to the instances of a template,
+        # by whoever runs the backend
+        deploy:
+          use:
+            - { role: doc-page-user }
+            - { role: doc-page-manage, isMfaRequired: true }
+          system:
+            - { role: doc-page-manage, isMfaRequired: true }

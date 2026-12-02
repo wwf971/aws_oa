@@ -22,6 +22,19 @@
 #        -> requires MFA of itself: its session of before is refused (-7
 #           mfaSignInRequired), a session begun with its code is served
 #        -> lifts the requirement
+#   -> registering, when the deployment offers it (GET /status signUp): a
+#      TEMPORARY account registers itself, as a page does it, with an address of
+#      the mailbox simulator of aws (success+…@simulator.amazonses.com: the
+#      confirmation email is taken and read by nobody)
+#        -> an address the sign-up policy does not let in is refused by the
+#           pool trigger, before anything is made
+#        -> the registration is not usable before its address is confirmed
+#        -> the email the trigger writes is a link to a page the deployment lists
+#        -> confirmed at the maintenance door of the function (what stands in
+#           for the click on the link), it signs in, and has the roles of the
+#           policy and its rows of the user table
+#      the sign-up policy must let that address in: in the mode allowList, the
+#      list names "@simulator.amazonses.com"
 #   -> ALWAYS, also when a check failed: each temporary user removes itself
 #      (DeleteUser with its own token) and its rows of the user table are
 #      deleted
@@ -54,6 +67,9 @@ from aws_utils import (
     check,
     check_count,
     denied_report,
+    maintain_invoke,
+    password_make,
+    signup_decide,
     step,
     step_try,
     timestamp_resource_make,
@@ -86,6 +102,12 @@ THROTTLE_ROUND_COUNT = 4
 # how long the user list of the pool is given to follow a deletion
 LIST_SETTLE_SEC = 60
 
+# the mailbox simulator of aws takes a message for this address and delivers it to nobody:
+# what a check registers with, so no person is sent a confirmation email, and no address
+# that bounces is written to
+SIGN_UP_ADDRESS = "success+{label}@simulator.amazonses.com"
+WAY_PASSWORD = "password"
+
 
 def deploy_check():
     config = config_load()
@@ -101,6 +123,7 @@ def deploy_check():
     api_gateway_answer_check(url)
     sign_in_check(config, config_gen, url, auth_provider)
     mfa_require_check(config, config_gen, url, auth_provider)
+    sign_up_check(config, config_gen, url, auth_provider)
 
     if denied_report():
         print(f"\ncheck INCOMPLETE: {check_count()} checks passed, see above for what was denied")
@@ -120,11 +143,22 @@ def api_check(url, auth_provider):
         answer["data"]["service"] == "react-doc-account" and answer["data"]["contractVersion"] == 1,
         "it is the account service, contract version 1",
     )
+    auth = dict(answer["data"]["auth"])
+    federated = auth.pop("federated", None)
     check(
-        answer["data"]["auth"]
-        == {"kind": "cognito", "region": auth_provider["region"],
-            "userPoolId": auth_provider["userPoolId"], "clientId": auth_provider["clientId"]},
+        auth == {"kind": "cognito", "region": auth_provider["region"],
+                 "userPoolId": auth_provider["userPoolId"], "clientId": auth_provider["clientId"]},
         "it names the pool and the doc client of config_gen.yaml",
+    )
+    check(
+        federated == auth_provider.get("federated"),
+        "and the identity providers a person may sign in through, as config_gen.yaml has them"
+        + (f": {', '.join(one['id'] for one in federated['providerList'])}" if federated else " (none)"),
+    )
+    sign_up = answer["data"]["signUp"]
+    check(
+        sign_up["mode"] in ("closed", "allowList", "open") and isinstance(sign_up["wayList"], list) and isinstance(sign_up["isRequestOffered"], bool),
+        f"it says whether and how a person registers: mode {sign_up['mode']}, ways {', '.join(sign_up['wayList']) or 'none'}",
     )
     check(header_dict.get("access-control-allow-origin") == "*", "the answer allows any origin (CORS)")
     status, header_dict, _ = http_call(
@@ -220,7 +254,7 @@ def sign_in_check(config, config_gen, url, auth_provider):
         check(
             me["userName"] == username and me["email"] == user["email"] and me["status"] == "active"
             and me["isAdmin"] is False and me["groupList"] == []
-            and me["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": user["sub"]}],
+            and me["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": user["sub"], "via": ""}],
             "the answer is the user: its name, email, no groups, its cognito subject",
         )
         check(
@@ -254,6 +288,131 @@ def sign_in_check(config, config_gen, url, auth_provider):
                 not temp_user_is_listed_wait(ctx, username),
                 "and from the list of users of the pool",
             )
+
+
+def sign_up_check(config, config_gen, url, auth_provider):
+    """registering, through the deployed pool, its trigger and the api: what
+    only the deployed stack shows (the trigger attached to the pool, the pool
+    taking registrations, the shared config read by the function)."""
+    step("registering: a person makes an account by itself")
+    cognito = cognito_client_make(config)
+    dynamodb = aws_client_make(config, "dynamodb")
+    lambda_client = aws_client_make(config, "lambda")
+    table_name = config_gen["user_table"]["table_name"]
+    function_name = config_gen["account_service"]["lambda_function"]
+    region, client_id = auth_provider["region"], auth_provider["clientId"]
+    ctx = {"region": region, "client_id": client_id, "cognito": cognito, "pool_id": auth_provider["userPoolId"]}
+    _status, _headers, answer = http_call("GET", f"{url}/status")
+    sign_up = answer["data"]["signUp"]
+    is_done, policy_answer = step_try(
+        "the sign-up policy read at the maintenance door of the function (registering is not checked)",
+        maintain_invoke, lambda_client, function_name, "", "GET", "/maintain/signup/policy",
+    )
+    if not is_done:
+        return
+    check(policy_answer.get("code") == 0, f"the function says its sign-up policy at the maintenance door: {policy_answer.get('message', 'ok')}")
+    policy = policy_answer["data"]["policy"]
+    check(policy["mode"] == sign_up["mode"], f"the mode GET /status says is the one of the policy ({policy['mode']})")
+
+    def sign_up_call(username, email, password):
+        return cognito_public_call(region, "SignUp", {
+            "ClientId": client_id, "Username": username, "Password": password,
+            "UserAttributes": [{"Name": "email", "Value": email}],
+            "ClientMetadata": {"returnUrl": "https://elsewhere.example.net/"},
+        })
+
+    def refusal_get(username, email):
+        try:
+            sign_up_call(username, email, password_make())
+        except CognitoRefusal as error:
+            return error.error_type, str(error)
+        return None, ""
+
+    label = timestamp_resource_make().replace("_", "-")
+    email = SIGN_UP_ADDRESS.format(label=label)
+    if WAY_PASSWORD not in sign_up["wayList"]:
+        error_type, text = refusal_get(email, email)
+        check(error_type is not None, f"registering by a password is not offered, and the pool refuses a registration: {text}")
+        check(pool_user_get(ctx, email) is None, "nothing is made of it")
+        return
+    error_type, text = refusal_get(f"not-the-address-{label}", email)
+    check(
+        error_type == "UserLambdaValidationException" and "signUpRefused:userNameNotEmail" in text,
+        "a registration whose user name is not its address is refused by the pool trigger",
+    )
+    if policy["mode"] == "allowList":
+        stranger = f"stranger-{label}@example.net"
+        error_type, text = refusal_get(stranger, stranger)
+        check(
+            error_type == "UserLambdaValidationException" and "signUpRefused:notListed" in text,
+            f"an address that is not on the allow list is refused by the pool trigger: {text}",
+        )
+        check(pool_user_get(ctx, stranger) is None, "nothing is made of it, and no email is sent")
+    reason = signup_decide(policy, email, WAY_PASSWORD)
+    if reason is not None:
+        print(f"  the sign-up policy does not let the address of a check in ({reason}): a registration is not walked through.")
+        print('  in the mode allowList, name "@simulator.amazonses.com" on the list (the mailbox simulator of aws: nobody reads its mail)')
+        return
+
+    user = {"username": email, "email": email, "password": password_make(), "sub": ""}
+    try:
+        answer = sign_up_call(email, email, user["password"])
+        user["sub"] = answer["UserSub"]
+        check(
+            answer["UserConfirmed"] is False and answer["CodeDeliveryDetails"]["DeliveryMedium"] == "EMAIL",
+            f"an address the policy lets in registers; its confirmation email is sent ({email})",
+        )
+        check(pool_user_get(ctx, email)["status"] == "UNCONFIRMED", "the registration waits for its address to be confirmed")
+        check(user_id_find(dynamodb, table_name, auth_id_build(AUTH_SYSTEM_COGNITO, user["sub"])) is None, "it is no user yet")
+        try:
+            session_start(ctx, user)
+            error_type = None
+        except CognitoRefusal as error:
+            error_type = error.error_type
+        check(error_type == "UserNotConfirmedException", "and cannot sign in: the pool says it is not confirmed")
+        check(refusal_get(email, email)[0] == "UsernameExistsException", "the same address again: the pool says the user name is taken")
+        # the email the trigger writes, asked of the function as the pool asks it
+        return_url_list = config["account_service"].get("signup", {}).get("return_url_list") or []
+        event = {
+            "triggerSource": "CustomMessage_SignUp", "userName": email, "callerContext": {"clientId": client_id},
+            "request": {"userAttributes": {"email": email}, "codeParameter": "{####}", "clientMetadata": {"returnUrl": "https://elsewhere.example.net/"}},
+            "response": {},
+        }
+        answered = json.loads(lambda_client.invoke(FunctionName=function_name, Payload=json.dumps(event).encode())["Payload"].read())
+        message = answered.get("response", {}).get("emailMessage", "")
+        if return_url_list:
+            check(
+                f'href="{return_url_list[0]}?auth=cognito.confirm&client={client_id}&user=' in message and "{####}" in message
+                and "elsewhere.example.net" not in message,
+                f"the confirmation email is a link to a page the deployment lists ({return_url_list[0]}), never to one a page made up",
+            )
+        else:
+            check(message == "", "no page is listed to lead back to: the confirmation email is the one of the pool, with its code")
+        answer = maintain_invoke(lambda_client, function_name, "", "POST", "/maintain/signup/confirm", {"userName": email})
+        check(answer.get("code") == 0, f"the address is confirmed at the maintenance door, which stands in for the click on the link: {answer.get('message', 'ok')}")
+        session_start(ctx, user)
+        check("AccessToken" in user.get("token", {}), "confirmed, it signs in with the password it chose")
+        status, _headers, answer = http_call("GET", f"{url}/me", token=user["token"]["AccessToken"])
+        me = answer["data"]["user"]
+        check(
+            status == 200 and me["userName"] == email and me["email"] == email and me["status"] == "active" and me["cognitoStatus"] == "CONFIRMED",
+            "GET /me answers the account: its user name is its address",
+        )
+        check(
+            me["groupList"] == sorted(policy["roleList"]),
+            f"it holds the roles the policy gives an account that registered ({', '.join(policy['roleList']) or 'none'}), and its first token says them",
+        )
+        check(
+            me["identityList"] == [{"authSystemType": "cognito", "userIdFromAuth": user["sub"], "via": ""}] and me["isSessionFederated"] is False,
+            "one identity so far; its session was signed in by the pool itself",
+        )
+    finally:
+        step("remove the registered account and its rows")
+        if pool_user_get(ctx, email) is not None:
+            temp_user_remove(ctx, dynamodb, table_name, user)
+            check(pool_user_get(ctx, email) is None, "the registered account is gone from the pool")
+        if user["sub"]:
+            check(user_id_find(dynamodb, table_name, auth_id_build(AUTH_SYSTEM_COGNITO, user["sub"])) is None, "and from the user table")
 
 
 def mfa_require_check(config, config_gen, url, auth_provider):

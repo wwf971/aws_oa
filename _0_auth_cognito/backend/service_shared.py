@@ -27,6 +27,21 @@ IS_REGISTER_REQUEST_OFFERED = os.environ.get("IS_REGISTER_REQUEST_OFFERED") == "
 REQUEST_OPEN_COUNT_MAX = int(os.environ.get("REQUEST_OPEN_COUNT_MAX", "300"))
 REQUEST_TTL_DAY = int(os.environ.get("REQUEST_TTL_DAY", "30"))
 IS_EMAIL_SENT = os.environ.get("IS_EMAIL_SENT") == "true"
+# registering (ensure_account_service.py signup_setting_build): {
+#   policy            the sign-up policy of the service's own config: what holds when
+#                     the deployment has no shared config, or its section signUp is not there
+#   isPolicyShared    the policy is read from the shared config (TABLE_CONFIG) first
+#   returnUrlList     where a confirmation link may lead
+#   returnUrlPatternList   more such addresses, as patterns ("*": one run without "/")
+#   serviceLabel      what a confirmation email calls the place a person registers at
+#   federated         { domain, clientId, providerList: [{ id, way, label }] } when the pool
+#                     federates an identity provider, else {}
+# }
+SIGNUP_SETTING = json.loads(os.environ.get("SIGNUP_SETTING") or "{}")
+FEDERATED = SIGNUP_SETTING.get("federated") or {}
+# the app clients whose sessions another identity provider signed in: such a session never
+# passed the MFA of the pool (user_identity_util.claims_is_federated)
+CLIENT_ID_FEDERATED_LIST = [FEDERATED["clientId"]] if FEDERATED.get("clientId") else []
 
 # --------------------------------------------------------------------- answer
 # the codes of the storage contract, which the auth contract shares. the http
@@ -56,6 +71,8 @@ REASON_MFA_REQUIRED = "mfaRequired"
 REASON_ACCOUNT_DISABLED = "accountDisabled"
 REASON_SELF_LOCKOUT = "selfLockout"
 REASON_REGISTER_REQUEST_NOT_OFFERED = "registerRequestNotOffered"
+# a named sign-up policy does not let the account in (data.refusal says why: notOffered, notListed, full)
+REASON_SIGN_UP_REFUSED = "signUpRefused"
 
 # data.limit of the code -10
 LIMIT_REQUEST_OPEN_COUNT = "requestOpenCount"

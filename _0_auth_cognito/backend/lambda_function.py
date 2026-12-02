@@ -5,8 +5,14 @@
 # an account asks for one. what the service is built of and why:
 # ../auth_cognito_impl.md#account-service
 #
+# the same function is what the user pool asks while a person registers (an
+# event with a triggerSource: pool_trigger.py), and it has a maintenance door
+# for the scripts of this sub-project (an event { kind: "maintain", … }).
+#
 # START READING HERE: lambda_handler -> request_answer -> the api_* function
 # of the route. the details live in the other modules:
+#   pool_trigger.py   registering: the sign-up policy, the confirmation link,
+#                     an identity of another provider bound to an account
 #   user_pool.py      the cognito user pool: password state, MFA, groups
 #   user_table.py     the user table: user_id, profile, identities
 #                     (+ user_identity_util.py, shared with every service)
@@ -15,7 +21,8 @@
 #
 # routes (answers are {code, data, message}; code 0 = done):
 #   for everyone, no token
-#     GET  /status                      what this service is, what to sign in with
+#     GET  /status                      what this service is, what to sign in with,
+#                                       whether and how a person may register
 #     POST /register/request            {email, name, note?} -> {requestId}
 #   for a signed-in person (Authorization: Bearer {access token})
 #     GET  /me                          {user} (with mfaAccess)
@@ -31,6 +38,7 @@
 #     POST /admin/user/session/revoke   {userId} -> {user}
 #     POST /admin/user/mfa/reset        {userId} -> {user}
 #     POST /admin/user/mfa/require      {userId, isRequired} -> {user}
+#     POST /admin/user/allowance/set    {userId, name, value | null} -> {user}
 #     GET  /admin/group/list            {groupList} (isAdminGroup, isDefault)
 #     GET  /admin/request/list          {requestList}
 #     POST /admin/request/approve       {requestId, userName?, groupList?} -> {user}
@@ -41,6 +49,12 @@
 # service: user_identity_util.mfa_refusal_get); GET /me answers it anyway,
 # saying in mfaAccess what the services make of the session.
 #
+#   the maintenance door (the function invoked directly by whoever may:
+#   a script of this sub-project), { kind: "maintain", method, path, args }
+#     GET  /maintain/signup/policy      the sign-up policy as the service reads it now
+#     POST /maintain/signup/confirm     {userName} -> {} : a registration confirmed
+#                                       without its link (a check of the deployment)
+#
 # a password never passes through this service: a person gives it to cognito
 # directly, and an invitation or a reset code is emailed by cognito.
 
@@ -50,13 +64,17 @@ import traceback
 import request_table
 import user_pool
 import user_table
+from pool_trigger import PoolTrigger, TriggerRefusal
 from service_shared import (
     CLIENT_ID,
+    CLIENT_ID_FEDERATED_LIST,
     CODE_BAD_REQUEST,
+    CODE_NOT_ALLOWED,
     CODE_NOT_FOUND,
     CODE_NOT_SIGNED_IN,
     CODE_OK,
     CONTRACT_VERSION,
+    FEDERATED,
     GROUP_ADMIN,
     GROUP_DEFAULT_LIST,
     IS_EMAIL_SENT,
@@ -68,8 +86,10 @@ from service_shared import (
     REASON_MFA_REQUIRED,
     REASON_REGISTER_REQUEST_NOT_OFFERED,
     REASON_SELF_LOCKOUT,
+    REASON_SIGN_UP_REFUSED,
     REGION,
     SERVICE_NAME,
+    SIGNUP_SETTING,
     TABLE_USER,
     USER_POOL_ID,
     ApiError,
@@ -86,12 +106,18 @@ from service_shared import (
     time_text_from_ms,
     user_name_parse,
 )
+from shared_config_util import SECTION_SIGN_UP, shared_config_from_env
+from signup_policy_util import REFUSAL_POLICY_UNKNOWN, WAY_PASSWORD, policy_name_read, signup_policy_read, signup_way_list
 from user_identity_util import (
     AUTH_SYSTEM_COGNITO,
+    CODE_NOT_SIGNED_IN as CODE_MFA_SIGN_IN,
+    REASON_MFA_SIGN_IN_REQUIRED,
     STATUS_ACTIVE,
     STATUS_DISABLED,
+    allowance_set,
     auth_id_build,
     claims_group_list,
+    claims_is_federated,
     mfa_access_get,
     mfa_refusal_get,
     profile_get,
@@ -110,11 +136,22 @@ ADMIN_CHECK_CACHE_SEC = 60
 
 admin_check_time_by_username = {}
 
+EVENT_KIND_MAINTAIN = "maintain"
+
+# the shared config of the deployment (/_doc_page_config), when it has one
+shared_config = shared_config_from_env(user_table.dynamodb)
+
 
 # -------------------------------------------------------------------- handler
 
 
 def lambda_handler(event, context):
+    if isinstance(event, dict) and "triggerSource" in event:
+        # the user pool asks while a person registers. what it gets back is the
+        # event; an exception refuses, and its text is what the pool tells the page
+        return pool_trigger_make().handle(event)
+    if isinstance(event, dict) and event.get("kind") == EVENT_KIND_MAINTAIN:
+        return maintain_answer(event)
     try:
         return resp(CODE_OK, request_answer(event))
     except ApiError as error:
@@ -154,6 +191,113 @@ def request_answer(event):
         return ROUTE_ADMIN[route_key](caller, body)
 
     raise ApiError(CODE_NOT_FOUND, f"no such route: {route_key[0]} {route_key[1]}")
+
+
+# ---------------------------------------------------------------- registering
+
+
+def signup_policy_get():
+    """the sign-up policy as it holds now: the section signUp of the shared
+    config when the deployment has one that names it, else the policy of the
+    service's own config (None there: closed)."""
+    value = shared_config.section_get(SECTION_SIGN_UP) if SIGNUP_SETTING.get("isPolicyShared") else None
+    return value if value is not None else SIGNUP_SETTING.get("policy")
+
+
+def way_available_list():
+    """the ways of registering this deployment has: a password always, and
+    the identity providers its pool federates."""
+    return [WAY_PASSWORD] + [provider["way"] for provider in FEDERATED.get("providerList") or []]
+
+
+def pool_trigger_make():
+    return PoolTrigger(
+        user_pool, user_table.dynamodb, TABLE_USER, signup_policy_get,
+        {
+            "returnUrlList": SIGNUP_SETTING.get("returnUrlList") or [],
+            "returnUrlPatternList": SIGNUP_SETTING.get("returnUrlPatternList") or [],
+            "wayAvailableList": way_available_list(),
+            "serviceLabel": SIGNUP_SETTING.get("serviceLabel") or "",
+        },
+        log=log_write,
+    )
+
+
+def signup_status_get():
+    """what GET /status says of registering. a policy that cannot be read
+    is said as closed: the page then offers no registration, and a person
+    with an account still signs in."""
+    try:
+        policy = signup_policy_read(signup_policy_get())
+    except Exception:
+        traceback.print_exc()
+        policy = signup_policy_read(None)
+    return {
+        "mode": policy["mode"],
+        "wayList": signup_way_list(policy, way_available_list()),
+        "isRequestOffered": IS_REGISTER_REQUEST_OFFERED,
+        # the named policies a page of an application registers a person under: what each
+        # offers, never who it lists
+        "policyByName": {
+            name: {"mode": named["mode"], "wayList": signup_way_list(named, way_available_list())}
+            for name, named in policy["policyByName"].items()
+        },
+    }
+
+
+def maintain_answer(event):
+    """the maintenance door: asked by whoever may invoke the function (an iam
+    principal: a script of this sub-project), never by a page. answered
+    { code, message, data } as what the invocation returns."""
+    route_key = (str(event.get("method") or "GET").upper(), str(event.get("path") or ""))
+    args = event.get("args") if isinstance(event.get("args"), dict) else {}
+    try:
+        if route_key == ("GET", "/maintain/signup/policy"):
+            return {"code": CODE_OK, "data": {"policy": signup_policy_read(signup_policy_get()), "wayAvailableList": way_available_list()}}
+        if route_key == ("POST", "/maintain/signup/confirm"):
+            user_name = text_parse(args, "userName", 128)
+            user_pool.user_confirm(user_name)
+            log_write("sign-up confirm at the maintenance door", username=user_name)
+            return {"code": CODE_OK, "data": {}}
+        if route_key == ("GET", "/maintain/user/get"):
+            return {"code": CODE_OK, "data": user_answer(maintain_user_id_get(args))}
+        if route_key == ("POST", "/maintain/user/allowance/set"):
+            user_id = maintain_user_id_get(args)
+            allowance_write(user_id, args)
+            log_write("account allowance set at the maintenance door", user=user_id, name=args.get("name"), value=args.get("value"))
+            return {"code": CODE_OK, "data": user_answer(user_id)}
+        return {"code": CODE_NOT_FOUND, "message": f"no such route of the maintenance door: {route_key[0]} {route_key[1]}"}
+    except ApiError as error:
+        answer = {"code": error.code, "message": error.message}
+        if error.data is not None:
+            answer["data"] = error.data
+        return answer
+    except Exception:
+        traceback.print_exc()
+        return {"code": CODE_BAD_REQUEST, "message": "the account service failed"}
+
+
+def maintain_user_id_get(args):
+    """the user a request of the maintenance door is about: by its userId,
+    or by the user name it signs in with (userName)."""
+    if args.get("userId"):
+        return text_parse(args, "userId", 64)
+    pool_user = user_pool.user_get(text_parse(args, "userName", 128))
+    user_id = user_id_find(user_table.dynamodb, TABLE_USER, auth_id_build(AUTH_SYSTEM_COGNITO, pool_user["sub"])) if pool_user else None
+    if not user_id:
+        raise ApiError(CODE_NOT_FOUND, "no such user")
+    return user_id
+
+
+def allowance_write(user_id, body):
+    """one allowance of an account written, or with value null taken away
+    (user_identity_util.allowance_set): { name, value }."""
+    try:
+        return allowance_set(user_table.dynamodb, TABLE_USER, user_id, body.get("name"), body.get("value"))
+    except ValueError as error:
+        raise ApiError(CODE_BAD_REQUEST, str(error))
+    except KeyError:
+        raise ApiError(CODE_NOT_FOUND, "no such user")
 
 
 # --------------------------------------------------------------------- caller
@@ -206,7 +350,7 @@ def mfa_rule_apply(caller):
     that passed MFA, by the rule every service shares: no authenticator app
     on (the profile row) -8 mfaSetupRequired, a session signed in before the
     requirement or before the app was turned on -7 mfaSignInRequired."""
-    refusal = mfa_refusal_get(caller["profile"], caller["claims"])
+    refusal = mfa_refusal_get(caller["profile"], caller["claims"], client_id_federated_list=CLIENT_ID_FEDERATED_LIST)
     if refusal is not None:
         code, reason, message = refusal
         raise ApiError(code, message, {"reason": reason})
@@ -217,6 +361,13 @@ def admin_check(caller):
     group (the token may be an hour old), and it has MFA turned on, which
     means every one of its sessions passed the code of its authenticator app."""
     username = caller["username"]
+    # "MFA turned on" means every session passed its code only for a session the pool signed
+    # in itself: one that came through another identity provider was never asked
+    if claims_is_federated(caller["claims"], CLIENT_ID_FEDERATED_LIST):
+        raise ApiError(
+            CODE_MFA_SIGN_IN, "an account admin signs in with the password and the code of the authenticator app",
+            {"reason": REASON_MFA_SIGN_IN_REQUIRED},
+        )
     time_now = time.time()
     time_checked = admin_check_time_by_username.get(username)
     if time_checked is not None and time_now - time_checked < ADMIN_CHECK_CACHE_SEC:
@@ -297,11 +448,14 @@ def user_answer_build(record):
             if is_mfa_required and profile["mfa_required_time"] else ""
         ),
         "cognitoStatus": pool_user.get("status", ""),
+        # what the account was given beside its roles (auth_cognito_impl.md#allowances)
+        "allowanceList": [{"name": name, "value": profile["allowance"][name]} for name in sorted(profile.get("allowance") or {})],
         "timeCreated": time_text_from_iso(profile["created_at"]),
         "identityList": [
             {
                 "authSystemType": identity["auth_system_type"],
                 "userIdFromAuth": identity["user_id_from_auth"],
+                "via": identity.get("via", ""),
             }
             for identity in record["identity_list"]
         ],
@@ -363,15 +517,20 @@ def account_create(caller, username, email, name, group_list):
 
 
 def api_status(body):
+    auth = {"kind": "cognito", "region": REGION, "userPoolId": USER_POOL_ID, "clientId": CLIENT_ID}
+    if FEDERATED:
+        # where a page sends a person to sign in through another identity provider, and the
+        # app client such a session belongs to
+        auth["federated"] = {
+            "domain": FEDERATED["domain"],
+            "clientId": FEDERATED["clientId"],
+            "providerList": [{"id": one["id"], "way": one["way"], "label": one["label"]} for one in FEDERATED["providerList"]],
+        }
     return {
         "service": SERVICE_NAME,
         "contractVersion": CONTRACT_VERSION,
-        "auth": {
-            "kind": "cognito",
-            "region": REGION,
-            "userPoolId": USER_POOL_ID,
-            "clientId": CLIENT_ID,
-        },
+        "auth": auth,
+        "signUp": signup_status_get(),
         "isRegisterRequestOffered": IS_REGISTER_REQUEST_OFFERED,
     }
 
@@ -401,8 +560,39 @@ def api_me(caller, body):
     before, so it is told to sign in again."""
     record = user_record_get(caller["user_id"])
     user = user_answer_build(record)
-    user["mfaAccess"] = mfa_access_get(record["profile"], caller["claims"])
+    user["mfaAccess"] = mfa_access_get(record["profile"], caller["claims"], client_id_federated_list=CLIENT_ID_FEDERATED_LIST)
+    # whether the session that asked was signed in by another identity provider (Google)
+    user["isSessionFederated"] = claims_is_federated(caller["claims"], CLIENT_ID_FEDERATED_LIST)
     return {"user": user}
+
+
+def api_me_policy_take(caller, body):
+    """the account signed in takes what a named sign-up policy gives: its
+    roles, when the policy lets the address of the account in. so a person
+    who had an account before uses an application as one who registered at
+    its page does. the roles are in the next credential the page asks for."""
+    try:
+        policy_name = policy_name_read(body.get("policy"))
+    except ValueError as error:
+        raise ApiError(CODE_BAD_REQUEST, str(error))
+    if not policy_name:
+        raise ApiError(CODE_BAD_REQUEST, "policy: the name of a named sign-up policy")
+    pool_user = pool_user_need(user_record_get(caller["user_id"]))
+    # the address decides, so it must be one somebody confirmed
+    if not pool_user.get("is_email_verified"):
+        raise ApiError(CODE_NOT_ALLOWED, "the address of the account is not confirmed", {"reason": REASON_SIGN_UP_REFUSED, "refusal": "emailNotVerified"})
+    try:
+        taken = pool_trigger_make().policy_take(pool_user["username"], pool_user["email"], policy_name, user_pool.user_group_list(pool_user["username"]))
+    except TriggerRefusal as refusal:
+        if refusal.reason == REFUSAL_POLICY_UNKNOWN:
+            raise ApiError(CODE_NOT_FOUND, f"no sign-up policy {policy_name}")
+        raise ApiError(
+            CODE_NOT_ALLOWED, str(refusal).partition(" ")[2] or "the policy does not let this account in",
+            {"reason": REASON_SIGN_UP_REFUSED, "refusal": refusal.reason, "policy": policy_name},
+        )
+    if taken["roleGivenList"]:
+        admin_check_forget(pool_user["username"])
+    return taken
 
 
 def api_me_name_set(caller, body):
@@ -606,6 +796,18 @@ def api_user_mfa_require(caller, body):
     return user_answer(user_id)
 
 
+def api_user_allowance_set(caller, body):
+    """one allowance of an account: what it is given beside its roles, as a
+    name and a small mapping the service of that name reads (value null: taken
+    away). nothing of a session ends: the service reads the profile at the
+    next request of the account."""
+    user_id = text_parse(body, "userId", 64)
+    user_record_get(user_id)
+    allowance_write(user_id, body)
+    log_write("account allowance set", admin=caller["user_id"], user=user_id, name=body.get("name"), value=body.get("value"))
+    return user_answer(user_id)
+
+
 def api_group_list(caller, body):
     """isDefault marks the groups a new account gets when the admin names
     none (group_default_list of the service config)."""
@@ -673,6 +875,7 @@ ROUTE_KEY_ME = ("GET", "/me")
 ROUTE_ME = {
     ROUTE_KEY_ME: api_me,
     ("POST", "/me/name/set"): api_me_name_set,
+    ("POST", "/me/policy/take"): api_me_policy_take,
 }
 
 ROUTE_ADMIN = {
@@ -686,6 +889,7 @@ ROUTE_ADMIN = {
     ("POST", "/admin/user/session/revoke"): api_user_session_revoke,
     ("POST", "/admin/user/mfa/reset"): api_user_mfa_reset,
     ("POST", "/admin/user/mfa/require"): api_user_mfa_require,
+    ("POST", "/admin/user/allowance/set"): api_user_allowance_set,
     ("GET", "/admin/group/list"): api_group_list,
     ("GET", "/admin/request/list"): api_request_list,
     ("POST", "/admin/request/approve"): api_request_approve,

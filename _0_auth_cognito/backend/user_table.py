@@ -30,6 +30,8 @@ def identity_parse(item):
         "auth_system_type": item.get("auth_system_type", {}).get("S", ""),
         "user_id_from_auth": user_id_from_auth,
         "auth_id": item["auth_id"]["S"],
+        # the auth system that holds the binding of an identity of another provider ('' for its own)
+        "via": item.get("via", {}).get("S", ""),
     }
 
 

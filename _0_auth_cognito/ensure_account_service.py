@@ -1,5 +1,7 @@
 # ensure the aws resource instances of the account service, in dependency order:
 #   request table -> lambda role -> lambda function
+#   -> the pool trigger (the pool may invoke the function; the pool asks it
+#      while a person registers) -> public signup of the pool, when configured
 #   -> http api (jwt authorizer, routes, stage, rate limits)
 #
 # the account service is the http api + lambda through which an account
@@ -18,6 +20,7 @@
 # not depend on it still run, and a re-run after the permission is added
 # does the rest (aws_utils.step_try).
 
+import json
 import sys
 from pathlib import Path
 
@@ -28,6 +31,8 @@ sys.path.insert(0, str(DIR_SELF.parent))
 
 from aws_utils import (
     PATH_ID_UTIL,
+    PATH_SHARED_CONFIG_UTIL,
+    PATH_SIGNUP_POLICY_UTIL,
     PATH_USER_IDENTITY_UTIL,
     api_route_ensure,
     api_stage_ensure,
@@ -42,16 +47,31 @@ from aws_utils import (
     lambda_integration_ensure,
     lambda_invoke_permission_ensure,
     lambda_log_group_delete,
+    lambda_permission_ensure,
     lambda_role_delete,
     lambda_role_ensure,
     lambda_zip_build,
+    section_row_get,
+    signup_policy_read,
     step_try,
     table_delete,
     table_ensure,
     table_ttl_ensure,
 )
-from ensure_cognito import config_gen_load, config_gen_save, config_load
+from ensure_cognito import (
+    IDENTITY_PROVIDER_SPEC,
+    cognito_client_make,
+    config_gen_load,
+    config_gen_save,
+    config_load,
+    group_name_list,
+    pool_arn_get,
+    pool_trigger_ensure,
+    public_signup_ensure,
+)
 from ensure_user_table import table_user_name_build
+
+from aws_utils.service_architect_util import shared_config_env_build, shared_config_gen_load, statement_shared_config
 
 DIR_BACKEND = DIR_SELF / "backend"
 
@@ -83,6 +103,17 @@ REQUEST_TTL_ATTRIBUTE = "expire_at"
 # a role made a moment ago can take minutes until lambda can assume it
 # (/doc/aws_oa_impl.md#iam-propagation)
 ROLE_ASSUME_WAIT_SEC = 600
+
+# what the pool asks the function while a person registers
+# (backend/pool_trigger.py): who may, the email of the confirmation link, the
+# roles and rows of an account whose address is confirmed
+POOL_TRIGGER_SOURCE_LIST = ["PreSignUp", "CustomMessage", "PostConfirmation"]
+POOL_TRIGGER_STATEMENT_ID = "cognito-trigger-invoke"
+
+# where the sign-up policy is read from (account_service.signup.policy_source)
+POLICY_SOURCE_SHARED = "shared"
+POLICY_SOURCE_CONFIG = "config"
+SECTION_SIGN_UP = "signUp"
 
 
 def names_build(config):
@@ -169,6 +200,12 @@ def role_policy_build(names, region, account_id, pool_id):
                     "cognito-idp:AdminResetUserPassword",
                     "cognito-idp:AdminSetUserMFAPreference",
                     "cognito-idp:AdminDeleteUser",
+                    # registering (backend/pool_trigger.py): an account made for a person another
+                    # identity provider vouches for, that identity bound to it; a registration
+                    # confirmed at the maintenance door
+                    "cognito-idp:AdminSetUserPassword",
+                    "cognito-idp:AdminLinkProviderForUser",
+                    "cognito-idp:AdminConfirmSignUp",
                 ],
                 "Resource": f"arn:aws:cognito-idp:{region}:{account_id}:userpool/{pool_id}",
             },
@@ -182,6 +219,8 @@ def role_policy_build(names, region, account_id, pool_id):
                     "dynamodb:PutItem",
                     "dynamodb:UpdateItem",
                     "dynamodb:DeleteItem",
+                    # an identity bound to a user that must still be there
+                    "dynamodb:ConditionCheckItem",
                 ],
                 "Resource": [arn_table_user, f"{arn_table_user}/index/*"],
             },
@@ -196,15 +235,83 @@ def role_policy_build(names, region, account_id, pool_id):
                 ],
                 "Resource": arn_table_request,
             },
-        ],
+        ] + statement_shared_config(region, account_id),
     }
 
 
-def lambda_env_build(names, config, pool_id, client_id):
+def return_url_pattern_list_read(value):
+    """account_service.signup.return_url_pattern_list as the service is told
+    it: each entry a pattern, or { pattern, label }."""
+    pattern_list = []
+    for one in value or []:
+        entry = {"pattern": one} if isinstance(one, str) else dict(one) if isinstance(one, dict) else {}
+        pattern = entry.get("pattern")
+        if not isinstance(pattern, str) or not pattern.startswith(("https://", "http://localhost:")) or "*" not in pattern.partition("://")[2].partition("/")[2] and "*" in pattern:
+            raise SystemExit(f"account_service.signup.return_url_pattern_list: a pattern is an https address whose path may hold '*' (one run without '/'), never its host: {one!r}")
+        pattern_list.append({"pattern": pattern, "label": str(entry.get("label") or "")})
+    return pattern_list
+
+
+def signup_setting_build(config, cognito_gen=None):
+    """what the service is told of registering (env SIGNUP_SETTING, read by
+    backend/service_shared.py). the policy here is the one of this
+    sub-project's own config, in the shape of the section signUp of the
+    shared config (@react-doc/backend_remote/config/doc/README.md#signup):
+    it holds when the deployment has no shared config, or policy_source is
+    "config". cognito_gen: what ensure_cognito.py recorded (the federated
+    client, the domain), None for a stack without them."""
+    signup_config = config["account_service"].get("signup") or {}
+    source = signup_config.get("policy_source") or POLICY_SOURCE_CONFIG
+    if source not in (POLICY_SOURCE_SHARED, POLICY_SOURCE_CONFIG):
+        raise SystemExit(f"account_service.signup.policy_source: {POLICY_SOURCE_SHARED} or {POLICY_SOURCE_CONFIG}")
+    try:
+        policy = signup_policy_read(signup_config.get("policy"), "account_service.signup.policy")
+    except ValueError as error:
+        raise SystemExit(f"the config does not read: {error}")
+    return {
+        "policy": policy,
+        "isPolicyShared": source == POLICY_SOURCE_SHARED,
+        "returnUrlList": list(signup_config.get("return_url_list") or []),
+        "returnUrlPatternList": return_url_pattern_list_read(signup_config.get("return_url_pattern_list")),
+        "serviceLabel": str(signup_config.get("service_label") or ""),
+        "federated": federated_build(config, cognito_gen or {}),
+    }
+
+
+def federated_build(config, cognito_gen):
+    """the identity providers a person may sign in through, as a page is told
+    (auth.federated of GET /status, and of the auth provider block): the
+    hosted domain of the pool, the app client such a session belongs to, the
+    providers. {} for a pool without one."""
+    name_federated = config["account_service"]["cognito"].get("app_client_federated")
+    client_id = (cognito_gen.get("app_client_federated_ids") or {}).get(name_federated)
+    if not client_id or not cognito_gen.get("domain"):
+        return {}
+    spec_by_name = {spec["name"]: key for key, spec in IDENTITY_PROVIDER_SPEC.items()}
+    client_config = config["cognito"]["user_pool"]["app_clients"][name_federated]
+    provider_list = [
+        {"id": name, "way": spec_by_name[name], "label": name}
+        for name in client_config.get("identity_providers") or []
+        if name in spec_by_name and name in (cognito_gen.get("identity_provider_list") or [])
+    ]
+    if not provider_list:
+        return {}
+    return {
+        "domain": cognito_gen["domain"],
+        "clientId": client_id,
+        "scopeList": list((client_config.get("oauth") or {}).get("scopes") or []),
+        "providerList": provider_list,
+    }
+
+
+def lambda_env_build(names, config, pool_id, client_id, cognito_gen=None):
     """the settings of the service, read by backend/service_shared.py."""
     service_config = config["account_service"]
     request_config = service_config["register_request"]
-    return {
+    signup_setting = signup_setting_build(config, cognito_gen)
+    return dict({
+        "SIGNUP_SETTING": json.dumps(signup_setting, separators=(",", ":"), sort_keys=True),
+    }, **(shared_config_env_build() if signup_setting["isPolicyShared"] else {}), **{
         "USER_POOL_ID": pool_id,
         "CLIENT_ID": client_id,
         "TABLE_USER": names["table_user"],
@@ -215,7 +322,7 @@ def lambda_env_build(names, config, pool_id, client_id):
         "REQUEST_OPEN_COUNT_MAX": str(request_config["open_count_max"]),
         "REQUEST_TTL_DAY": str(request_config["ttl_day"]),
         "IS_EMAIL_SENT": "true" if service_config["is_email_sent"] else "false",
-    }
+    })
 
 
 def account_role_ensure(iam, names, region, account_id, pool_id):
@@ -224,18 +331,59 @@ def account_role_ensure(iam, names, region, account_id, pool_id):
     )
 
 
-def account_lambda_ensure(lambda_client, names, config, role_arn, pool_id, client_id):
-    """the backend folder plus the two shared modules it imports as top level
-    modules (the user table rows, id issuing)."""
+def account_lambda_ensure(lambda_client, names, config, role_arn, pool_id, client_id, cognito_gen=None):
+    """the backend folder plus the shared modules it imports as top level
+    modules (the user table rows, id issuing, the shared config, the sign-up
+    policy)."""
     return lambda_function_ensure(
         lambda_client,
         names["lambda_function"],
         config["account_service"]["lambda"],
         role_arn,
-        lambda_env_build(names, config, pool_id, client_id),
-        lambda_zip_build(DIR_BACKEND, [PATH_USER_IDENTITY_UTIL, PATH_ID_UTIL]),
+        lambda_env_build(names, config, pool_id, client_id, cognito_gen),
+        lambda_zip_build(DIR_BACKEND, [PATH_USER_IDENTITY_UTIL, PATH_ID_UTIL, PATH_SHARED_CONFIG_UTIL, PATH_SIGNUP_POLICY_UTIL]),
         assume_wait_sec=ROLE_ASSUME_WAIT_SEC,
     )
+
+
+def account_pool_trigger_ensure(config, lambda_client, names, lambda_arn, pool_id):
+    """the pool asks the function while a person registers: the pool may
+    invoke it, then it is named as the trigger of the pool, and only then the
+    pool takes registrations (when the config says so): who may register is
+    decided by the trigger, so the pool never takes one without it."""
+    cognito = cognito_client_make(config)
+    lambda_permission_ensure(
+        lambda_client, names["lambda_function"], POOL_TRIGGER_STATEMENT_ID, "cognito-idp.amazonaws.com",
+        pool_arn_get(cognito, pool_id), "the user pool",
+    )
+    pool_trigger_ensure(cognito, pool_id, lambda_arn, POOL_TRIGGER_SOURCE_LIST)
+    public_signup_ensure(cognito, pool_id, config["cognito"]["user_pool"], is_enable_allowed=True)
+
+
+def signup_report(config, signup_setting):
+    """what holds for registering, said at the end of the script; and what
+    would not work: a role of the policy the pool has no group for."""
+    policy, source_text = signup_setting["policy"], "the config of this sub-project"
+    if signup_setting["isPolicyShared"]:
+        table_name = shared_config_gen_load().get("table_config")
+        if not table_name:
+            print("sign-up: policy_source is shared, and the deployment has no shared config yet (run the ensure script of /_doc_page_config): the policy of this config holds until then")
+        else:
+            row = section_row_get(aws_client_make(config, "dynamodb"), table_name, SECTION_SIGN_UP)
+            if row is None:
+                print(f"sign-up: the shared config has no section {SECTION_SIGN_UP}: the policy of this config holds")
+            else:
+                policy, source_text = signup_policy_read(row["value"]), f"the shared config, revision {row['revision']}"
+    way_list = [way for way in policy["wayList"] if way == "password" or signup_setting["federated"]]
+    print(f"sign-up ({source_text}): mode {policy['mode']}; ways {', '.join(way_list) or 'none'}; "
+          f"{len(policy['allowList'])} on the allow list; a new account is given {', '.join(policy['roleList']) or 'no role'}")
+    if not config["cognito"]["user_pool"]["self_signup_enabled"] and policy["mode"] != "closed":
+        print("  the pool takes no registration (cognito.user_pool.self_signup_enabled is false): whatever the policy says, nobody registers")
+    if policy["mode"] != "closed" and not signup_setting["returnUrlList"]:
+        print("  account_service.signup.return_url_list is empty: a confirmation email carries a code and no link back to a page")
+    role_missing_list = sorted(set(policy["roleList"]) - set(group_name_list(config["cognito"]["user_pool"].get("groups", []))))
+    if role_missing_list:
+        print(f"  the config of the pool names no group {', '.join(role_missing_list)}: an account that registers is not given it")
 
 
 # ------------------------------------------------------------------- http api
@@ -300,6 +448,11 @@ def account_service_ensure():
     client_ids = cognito_gen["app_client_ids"]
     client_id = client_ids[service_config["cognito"]["app_client"]]
     client_id_list = [client_ids[name] for name in service_config["cognito"]["app_client_accepted_list"]]
+    signup_setting = signup_setting_build(config, cognito_gen)
+    # a session another identity provider signed in is accepted too: the service knows it
+    # for one that never passed MFA (backend/service_shared.py CLIENT_ID_FEDERATED_LIST)
+    if signup_setting["federated"]:
+        client_id_list.append(signup_setting["federated"]["clientId"])
     issuer = f"https://cognito-idp.{region}.amazonaws.com/{pool_id}"
     # the user table has its name saved by ensure_user_table.py
     names["table_user"] = config_gen["user_table"]["table_name"]
@@ -331,11 +484,15 @@ def account_service_ensure():
     if is_role_done:
         is_lambda_done, lambda_arn = step_try(
             f"lambda function {names['lambda_function']} ensured (no http api: no account service)",
-            account_lambda_ensure, lambda_client, names, config, role_arn, pool_id, client_id,
+            account_lambda_ensure, lambda_client, names, config, role_arn, pool_id, client_id, cognito_gen,
         )
     is_api_done, api = False, None
     if is_lambda_done:
         service_gen["lambda_arn"] = lambda_arn
+        step_try(
+            "the pool trigger attached, then public signup of the pool as configured (nobody registers by themselves)",
+            account_pool_trigger_ensure, config, lambda_client, names, lambda_arn, pool_id,
+        )
         is_api_done, api = step_try(
             f"http api {names['http_api']} ensured (the account service cannot be reached)",
             account_api_ensure,
@@ -351,6 +508,9 @@ def account_service_ensure():
     auth_provider = {"region": region, "userPoolId": pool_id, "clientId": client_id}
     if "api_endpoint" in service_gen:
         auth_provider["accountApiUrl"] = service_gen["api_endpoint"]
+    if signup_setting["federated"]:
+        auth_provider["federated"] = signup_setting["federated"]
+    step_try("what holds for registering read (it is not said here)", signup_report, config, signup_setting)
     config_gen["account_service"] = service_gen
     config_gen["auth_provider"] = auth_provider
     config_gen_save(config_gen)

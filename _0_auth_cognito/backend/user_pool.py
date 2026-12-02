@@ -6,6 +6,8 @@
 # them.
 
 import re
+import secrets
+import string
 from concurrent.futures import ThreadPoolExecutor
 
 import boto3
@@ -88,6 +90,7 @@ def user_parse(user_raw):
         "username": user_raw["Username"],
         "sub": attribute_dict.get("sub", ""),
         "email": attribute_dict.get("email", ""),
+        "is_email_verified": attribute_dict.get("email_verified", "") == "true",
         "name": attribute_dict.get("name", ""),
         "status": user_raw.get("UserStatus", ""),
         "is_enabled": user_raw.get("Enabled", True),
@@ -171,6 +174,73 @@ def user_create(username, email, name):
     else:
         params["MessageAction"] = "SUPPRESS"
     return user_parse(pool_call("admin_create_user", **params)["User"])
+
+
+PASSWORD_UNKNOWN_LENGTH = 40
+PASSWORD_CLASS_LIST = [string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%^&*()-_=+"]
+
+
+def password_unknown_make():
+    """a password nobody is told: long, and with a character of every class a
+    password policy can ask for."""
+    character_list = [secrets.choice(one) for one in PASSWORD_CLASS_LIST]
+    character_list += [secrets.choice("".join(PASSWORD_CLASS_LIST)) for _ in range(PASSWORD_UNKNOWN_LENGTH - len(character_list))]
+    secrets.SystemRandom().shuffle(character_list)
+    return "".join(character_list)
+
+
+def user_create_confirmed(username, email, name):
+    """an account made for a person another identity provider vouches for
+    (pool_trigger.sign_up_external): its address counts as confirmed, no
+    message is sent, and its password is one nobody knows, set for good so
+    the account is a full one (CONFIRMED): the person signs in through the
+    provider, and may choose a password later through "forgot the password"."""
+    attribute_list = [{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}]
+    if name:
+        attribute_list.append({"Name": "name", "Value": name})
+    try:
+        pool_call("admin_create_user", Username=username, UserAttributes=attribute_list, MessageAction="SUPPRESS")
+    except ApiError as error:
+        # made a moment ago by a first try of the same sign-in: taken as it is
+        if "exists already" not in error.message:
+            raise
+    pool_call("admin_set_user_password", Username=username, Password=password_unknown_make(), Permanent=True)
+    return user_get(username)
+
+
+def user_confirm(username):
+    """a registration confirmed without its link: what the maintenance door
+    does for a check of the deployment (the person's click, stood in for).
+    as the link does, it leaves the address of the account confirmed too
+    (the pool marks it only for a confirmation by the code of the email)."""
+    try:
+        pool_call("admin_confirm_sign_up", Username=username)
+    except ApiError as error:
+        # confirmed already (asked twice): its address is still marked below
+        if "CONFIRMED" not in error.message:
+            raise
+    pool_call("admin_update_user_attributes", Username=username, UserAttributes=[{"Name": "email_verified", "Value": "true"}])
+
+
+def user_group_add(username, group_name):
+    pool_call("admin_add_user_to_group", Username=username, GroupName=group_name)
+
+
+def provider_link(username, provider_name, provider_user_id):
+    """an identity of another provider bound to an account of the pool: a
+    sign-in through that provider is from now on a sign-in to this account
+    (its subject, its groups). an identity bound already is left as it is."""
+    try:
+        cognito.admin_link_provider_for_user(
+            UserPoolId=USER_POOL_ID,
+            DestinationUser={"ProviderName": "Cognito", "ProviderAttributeValue": username},
+            SourceUser={"ProviderName": provider_name, "ProviderAttributeName": "Cognito_Subject", "ProviderAttributeValue": provider_user_id},
+        )
+    except ClientError as error:
+        message = error.response["Error"].get("Message", "")
+        if error.response["Error"]["Code"] == "InvalidParameterException" and "already" in message.lower():
+            return
+        raise
 
 
 def user_invitation_resend(username):

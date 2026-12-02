@@ -16,11 +16,15 @@ Cognito user pool  ── tokens ───────────────�
 account service (API Gateway + Lambda)  ── reads / writes ──►    who a user is for us: user_id, profile, identities
    an account admin issues, changes, revokes accounts
    a person without an account asks for one  ──► request table (DynamoDB)
+   ▲
+   │ the pool asks it while a person registers (its trigger):
+   │ may this address? what does the email say? what is a new account given?
+Cognito user pool
 ```
 
 - **The user pool** is the only place a password is checked. It answers a sign-in with tokens; the access token carries the user's groups.
 - **The user table** gives every person a **user id** of our own, independent of Cognito. Every service keys its data by the user id and reads here whether the account is active, and whether it must use MFA.
-- **The account service** is the one backend that changes accounts. It is what an **account admin** uses instead of the AWS console.
+- **The account service** is the one backend that changes accounts. It is what an **account admin** uses instead of the AWS console, and what the pool asks while a person [registers](#registering).
 
 ## Who Is Who
 
@@ -47,11 +51,13 @@ The first account admin is a user named in the config (`cognito.user_pool.users`
 | `config_gen.yaml` | written by the scripts: the ids AWS gave (pool, clients, api) and the block a doc page needs (`auth_provider`). Other sub-projects read the pool id, client ids and the user table name from here |
 | `ensure_architect.py` | ensures everything in order (pool, user table, account service); `--delete all` removes it |
 | `ensure_cognito.py`, `ensure_user_table.py`, `ensure_account_service.py` | the three stages, each runnable alone |
-| `backend/` | the code of the account service lambda; start at `backend/lambda_function.py` |
+| `backend/` | the code of the account service lambda; start at `backend/lambda_function.py`. `backend/pool_trigger.py`: what the pool asks while a person registers |
 | `test.py` | tests, on temporary resources only |
 | `check_deploy.py` | check of the deployed service over https, as a page uses it |
 | `test_user.py` | a throwaway account of the deployed pool (create / list / remove), for trying a doc page by hand or from a browser test |
-| `/aws_utils/user_identity_util.py` | the rows of the user table and how a token becomes a user; shared with every service, zipped into their lambdas |
+| `user_allowance.py` | the allowances of an account of the deployed user table (list / set / remove), at the maintenance door |
+| `/aws_utils/user_identity_util.py` | the rows of the user table, how a token becomes a user, an identity bound to a user, the MFA rule; shared with every service, zipped into their lambdas |
+| `/aws_utils/signup_policy_util.py`, `shared_config_util.py` | the sign-up policy read and applied; the shared config of the remote backend it may be read from (`/_doc_page_config`) |
 
 ## User Pool
 
@@ -59,7 +65,8 @@ One user pool holds every identity. What the ensure script sets, from `cognito.u
 
 | setting | value | why |
 |---|---|---|
-| who creates accounts | an administrator only (`self_signup_enabled: false`) | nobody can make an account for themselves; a person asks for one ([requests](#requests-for-an-account)) |
+| who creates accounts | an administrator only (`self_signup_enabled: false`), or the pool takes registrations (`true`) | `false`: nobody makes an account for themselves; a person asks for one ([requests](#requests-for-an-account)). `true`: a person [registers](#registering), and the account service, as the trigger of the pool, decides each registration. The switch is turned on only once the trigger is attached |
+| identity providers (`identity_providers`) | Google, when its client id and secret are configured | a person signs in through it and is the account of its address ([one person, one account](#one-person-one-account)). Not configured: nothing of it is made |
 | MFA (`mfa`) | `optional`, authenticator apps (TOTP) on | a user who turned MFA on is asked for the code at **every** sign-in. So "has MFA on" means "every session of this user passed MFA", which is what the account service asks of an admin. A pool cannot ask MFA of one group only |
 | sign-in name | the user name, a free text | no alias attributes: a person signs in by user name. An account issued by the account service gets its email as user name unless the admin names another |
 | email | verified automatically, sent by Cognito's default sender | invitations (temporary password) and password reset codes are emails of Cognito. The default sender allows about 50 emails a day |
@@ -72,6 +79,9 @@ One user pool holds every identity. What the ensure script sets, from `cognito.u
 |---|---|---|
 | `web` | the hosted UI (oauth code flow, redirect to a callback url), and programs signing in with user name + password | `callback_urls`, `oauth`; password, SRP and refresh sign-in |
 | `doc` | a doc page signing people in with its own form, against the public json api of Cognito (no redirect, works from any origin) | no oauth; password, SRP and refresh sign-in; token revocation on (signing out ends the refresh token); user existence errors hidden (a wrong user name is answered like a wrong password); access and id token 60 minutes, refresh token 30 days |
+| `doc_federated` | a doc page signing people in through another identity provider ("Continue with Google") | `identity_providers: [Google]` and nothing else: no password flow (refresh only), the authorization code flow, the scopes `openid email profile aws.cognito.signin.user.admin`, the callback urls of `account_service.signup.return_url_list`. Made only once the pool has the providers it names |
+
+**A client that signs in through other identity providers only is kept apart.** Its id is recorded under `app_client_federated_ids` of `config_gen.yaml`, not under `app_client_ids`: a sub-project that accepts "every app client" keeps accepting the ones people sign in to directly, and accepts a federated one only once it knows what such a session is ([below](#a-session-of-another-identity-provider)).
 
 The optional client keys (`is_token_revocation_enabled`, `is_user_existence_error_hidden`, `token_validity`) are only managed for a client that names them: a client configured without them keeps what it has on AWS. A client the config does not name at all is never touched.
 
@@ -108,21 +118,27 @@ Table `{name_prefix}-user` (this name is older than the `--` separator rule and 
 user_id                  auth_id          what
 {id}                     cognito#{sub}    one identity of the user in an auth service:
                                           auth_system_type, user_id_from_auth, username, email
+{id}                     google#{id}      an identity of another provider bound to the user: the
+                                          same fields, and via (the auth system that holds the
+                                          binding: cognito)
 {id}                     profile          the user itself: name, email, username,
                                           status active | disabled, origin, created_at, updated_at,
-                                          mfa_required, mfa_required_time, mfa_enabled_time
+                                          mfa_required, mfa_required_time, mfa_enabled_time,
+                                          allowance (what the account was given beside its groups)
 {id}                     script           marker of the users the ensure script made before profile rows existed
 auth-lock#cognito#{sub}  auth-lock        which user_id an identity belongs to (user_id_value)
+counter#signup           counter          how many accounts registered by themselves (count)
 ```
 
 - **identity -> user**: the lock row is read (consistent); the gsi is the fallback for a user from before lock rows. Lambdas deployed before the shared module query `gsi_auth_id` with `cognito#{sub}`; that keeps working, since neither the key schema nor the identity rows changed.
 - **user -> identities**: a query of the table with PK = `user_id`.
+- **One user, several identities.** A user has as many identity rows as it signs in with: the one a token is resolved by (`cognito#{sub}`: the auth system that issues our tokens) and those of the identity providers bound to it. `identity_link` adds one to a user that exists, on the condition that the identity is free (its lock row), so one identity never belongs to two users; the user id, and with it everything any service keeps, does not change.
 - **The lock row** is what stops two first requests of one person from making two users: it is written with a condition, in one transaction with the identity and the profile row. A gsi alone cannot do that, since it is eventually consistent.
 - **`status`** of the profile is what every service reads to refuse an account: `disabled` is set by the account service when an admin disables it. A service keeps the user id of an identity for a few minutes, never the profile: the profile row is read for every request (one consistent read), so a disabled person is refused at its next request, although an access token already issued is good for an hour.
 - **The MFA fields** say whether an account must use MFA ([An account that must use MFA](#an-account-that-must-use-mfa)): `mfa_required` (bool), `mfa_required_time` (unix ms, since when) and `mfa_enabled_time` (unix ms, since when its authenticator app is on; absent while it is off). A row without them, as every row from before, is an account that need not use MFA. Only the account service writes them.
-- **`origin`** says how the table came to know the user: `script` (the ensure script), `admin` (issued by an account admin), `auto` (first request of an account made elsewhere, e.g. in the AWS console), `legacy` (a user from before profile rows, which got its profile later).
+- **`origin`** says how the table came to know the user: `script` (the ensure script), `admin` (issued by an account admin), `signup` (it registered by itself, by a password or through another identity provider), `auto` (first request of an account made elsewhere, e.g. in the AWS console), `legacy` (a user from before profile rows, which got its profile later).
 
-All of this is implemented once, in `/aws_utils/user_identity_util.py`: `user_ensure` (the user of an identity, made when unknown), `user_resolve` (the user of a request, from the token claims) and `mfa_refusal_get` (the MFA rule, from the profile and the claims). The ensure script, the account service and the other services all go through it.
+All of this is implemented once, in `/aws_utils/user_identity_util.py`: `user_ensure` (the user of an identity, made when unknown), `identity_link` / `identity_unlink` (an identity bound to a user that exists, taken from it), `user_resolve` (the user of a request, from the token claims), `mfa_refusal_get` (the MFA rule, from the profile and the claims), `counter_get` / `counter_add`, and the allowances of an account (`allowance_set`, `allowance_parse`: [Allowances](#allowances)). The ensure script, the account service and the other services all go through it.
 
 ```text
 ensure_user_table.py
@@ -138,6 +154,19 @@ ensure_user_table.py
 
 An HTTP API (API Gateway) in front of one Lambda function. Its routes, arguments and answers are the ones of the auth contract and are not repeated here; this section says how they are answered.
 
+**One function, three kinds of events** (`backend/lambda_function.py` `lambda_handler`):
+
+```text
+an event of api gateway                     a request of the contract            request_answer
+an event with a triggerSource               the pool asks while a person         pool_trigger.PoolTrigger.handle
+                                            registers (Registering, below)
+{ kind: "maintain", method, path, args }    the maintenance door: whoever may    maintain_answer
+                                            invoke the function (the deploy
+                                            user: a script of this folder)
+```
+
+The trigger is this function and not one of its own on purpose: it is the same code that changes accounts, with the same role, and the deploy user needs no permission for a second function.
+
 ```text
 {name_prefix}--account-api        http api          CORS: any origin, GET / POST / OPTIONS, headers authorization, content-type
    GET  /status                   no token
@@ -150,6 +179,19 @@ An HTTP API (API Gateway) in front of one Lambda function. Its routes, arguments
 ```
 
 The jwt authorizer accepts an **access token** issued by the pool to one of the clients of `account_service.cognito.app_client_accepted_list`. API Gateway answers a missing or bad token itself (http 401), before the lambda runs.
+
+### The maintenance door
+
+```text
+GET  /maintain/signup/policy     { policy, wayAvailableList }    the sign-up policy as the function reads it now
+POST /maintain/signup/confirm    { userName } -> {}              a registration confirmed without its link, its
+                                                                 address marked confirmed as the link marks it
+GET  /maintain/user/get          { userId | userName } -> { user }           one user, as an admin route answers it
+POST /maintain/user/allowance/set { userId | userName, name, value | null } -> { user }
+                                                                 one allowance of an account written, or taken away
+```
+
+Asked by invoking the function (`maintain_invoke` of `/aws_utils/`), never over https: who may is IAM's to say. `signup/confirm` stands in for a person's click on the link of the email, for `check_deploy.py`, which registers an account nobody reads the mail of.
 
 ### Who may call what
 
@@ -229,7 +271,7 @@ MFA require      true:  profile mfa_required, mfa_required_time = now -> AdminUs
 
 ### An account that must use MFA
 
-The pool asks MFA of nobody (`OPTIONAL`). An admin may require it of one account (`POST /admin/user/mfa/require`); the requirement is ours, kept in the profile row, and every service of ours (this one, `_5_doc_storage`, the share service of `_1_asset_service`) enforces it through the same function of the shared module, right after the disabled check:
+The pool asks MFA of nobody (`OPTIONAL`). An admin may require it of one account (`POST /admin/user/mfa/require`); the requirement is ours, kept in the profile row, and every service of ours (this one, `_doc_page_storage`, the share service of `_doc_page_asset`) enforces it through the same function of the shared module, right after the disabled check:
 
 ```text
 mfa_refusal_get(profile, claims)                       user_identity_util.py, pure
@@ -246,6 +288,32 @@ mfa_refusal_get(profile, claims)                       user_identity_util.py, pu
 - **`GET /me` is answered to a refused session**, with `mfaAccess`, since turning the app on is what is left to such an account; every other route under `/me` and `/admin` applies the rule. On `/admin` the rule comes after the token check of the group and before the admin check against the pool, so an admin that must use MFA and has no app is answered `mfaSetupRequired`, one that need not use MFA `mfaRequired` as before.
 - **An admin may require MFA of itself**: there is no self-lockout check, its sessions end, and it signs in again with its code (an admin has its app on anyway). `isRequired: false` lifts the requirement and ends nothing. `mfa/reset` of a required account keeps it required and removes `mfa_enabled_time` at once.
 - **Nothing new in the role of the lambda**: `AdminGetUser`, `AdminUserGlobalSignOut` and `UpdateItem` on the user table were there already.
+
+### Allowances
+
+**What an account is given, and what it holds, are two things kept in two places.**
+
+<!--renderComp=DiagramText-->
+```text
+what an account MAY (its metadata)             what it HOLDS now (its state)
+  its groups          the pool                   counted by the service that keeps the things:
+  an allowance        its profile row              the vault service: its vaults, doc pages,
+    template/*  { instanceCountMax: 3 }            templates, the instances it made of each
+  written by an account admin                    said by GET /account of that service, and with
+  read by the service the name belongs to        each template (usage); never copied here
+```
+
+- **An allowance is a name and a small mapping** on the profile row of the account (the attribute `allowance`: one json text, `{ name: { key: value } }`), written by `POST /admin/user/allowance/set` (an account admin) and at the maintenance door (`user_allowance.py`). The shapes it takes are checked where it is written (`allowance_name_read`, `allowance_value_read` of the shared module); what a name means is its reader's, and this service reads none.
+- **A service has it without another read**: every service resolves a token to the profile row for every request (`user_resolve`), and `profile_parse` answers the allowances with it. So an allowance holds at the next request of the account, no session ends, and no service needs a permission it had not.
+- **It is written on the condition that it is what was read**, so two writers never lose each other's, and never beside another field of the profile.
+- **The names there are**: `template/{templateId}` and `template/*` (`{ isAllowed?, instanceCountMax? }`), read by the vault service of the remote backend (`/_doc_page_vault/backend/vault_service.py` `use_decide`; what they mean: `@react-doc/backend_remote/template/doc/README.md#who-may-and-how-many`).
+- **How much an account holds is not kept here**, on purpose: the service that keeps the things counts them from its own rows at the moment it is asked (an instance removed counts no more), and a copy in this table would only drift. An account console that wants both shows the allowance from here and the usage from `GET /account` of the service.
+
+```sh
+python3 user_allowance.py list   --user-name ada@example.com
+python3 user_allowance.py set    --user-name ada@example.com --name "template/*" --value '{"instanceCountMax": 3}'
+python3 user_allowance.py remove --user-name ada@example.com --name "template/*"
+```
 
 ### Requests for an account
 
@@ -291,15 +359,189 @@ email     {email}        which request an email has open: request_id, expire_at
 
 Every change an admin makes is written to the CloudWatch log of the function as one json line.
 
+## Registering
+
+A person makes an account by themselves where the deployment lets them: `cognito.user_pool.self_signup_enabled`, and a sign-up policy whose mode is not `closed`. The page sends the registration to the pool itself (the auth contract, `@react-doc/package/aws-utils/doc/auth-contract.md#registering-inside-the-page`); **the pool asks the account service at three moments**, and that is all of this backend there is to it:
+
+```text
+PreSignUp_SignUp              an email and a password were sent
+  -> the user name is the email, lower case              else refused: userNameNotEmail
+  -> the sign-up policy (signup_policy_util.signup_decide)
+       closed                                            refused: notOffered
+       the way is not offered                            refused: wayNotOffered
+       allowList, the address not on it                  refused: notListed
+       open, as many registered as may                   refused: full
+  -> the event back: the pool makes the account, UNCONFIRMED, and sends the email
+
+CustomMessage_SignUp,         the text of the email is asked for
+CustomMessage_ResendCode
+  -> a link to a page the deployment lists (return_url_list): the one the page asked for
+     (ClientMetadata.returnUrl) when it is listed, else the first
+       {url}?auth=cognito.confirm&client={clientId}&user={user name}&code={####}
+     ({####}: where the pool puts its code)
+  -> no page listed: the message of the pool is left as it is (the code, to be typed)
+
+PostConfirmation_ConfirmSignUp   the address was confirmed (the link was opened)
+  -> the roles of the policy, as groups of the pool (the general policy; a registration
+     under a named one: below)
+  -> the rows of the user table: identity, profile (origin signup), lock row
+  -> the count of registrations raised, once
+```
+
+- **A refusal is an exception**, whose text the pool hands to the page (`… failed with error signUpRefused:{reason} {a sentence}`). Nothing is made and no email is sent: the trigger runs before both.
+- **The roles are given before the first sign-in**, so the first token says them.
+- **`PostConfirmation` refuses nothing**: the pool has confirmed the account already. A role the pool has no group for is written to the log, and the account is made without it; the ensure script says beforehand which role of the policy the config of the pool does not name.
+- **The cap counts confirmed registrations** (`counter#signup`), read where a registration is decided: two at the same moment may both pass it. A check account removed is not counted back.
+- **The pool waits 5 seconds** for its trigger, the start of a new execution environment included, and tries again: every step can be done twice (an account found is taken, a binding there is left). The function has 512 MB for a faster start.
+
+**Where the policy is read** (`account_service.signup.policy_source`):
+
+| source | the policy is |
+| --- | --- |
+| `config` | `account_service.signup.policy` of this sub-project's config, in the function's environment |
+| `shared` | the section `signUp` of the shared config of the remote backend (`/_doc_page_config`), read from its table while the function runs and kept a minute: changed there, with no deployment here. While the deployment has no such section, the policy of `config` holds |
+
+The policy has the shape of that section either way (`@react-doc/backend_remote/config/doc/README.md#signup`); `GET /status` says of it what a page shows (`signUp.mode`, `signUp.wayList`: the ways of the policy the deployment has).
+
+### Named policies
+
+A page of an application (a way in of a product of the deployment service, `@react-doc/backend_remote/product/doc/README.md`) registers its people under a sign-up policy of its own: `signUp.policyByName.{name}` (`@react-doc/backend_remote/config/doc/README.md#named-policies`). What it means here, all in `backend/pool_trigger.py`:
+
+```text
+PreSignUp_SignUp               ClientMetadata.policy names the policy: THAT one decides
+                               (policyUnknown for a name the deployment has not), and the
+                               name is kept until the confirmation: a row of the user table,
+                               signup#{user name} / pending
+PreSignUp_ExternalProvider     the pool hands no word of the page over: let in when the general
+                               policy or any named one lets the address register this way
+PostConfirmation               the policy the registration was made under is taken off the table:
+                                 the general one   its roles, counted (counter#signup)
+                                 a named one       no role at all: the account takes the policy
+POST /me/policy/take { policy }     the account signed in takes what the policy gives
+  -> the address of the account is confirmed          else -8 signUpRefused (emailNotVerified)
+  -> it holds every role of the policy already        answered, nothing asked
+  -> the policy lets the address in (signup_decide with no way: the mode, the list, the cap)
+                                                      else -8 signUpRefused (notOffered, notListed, full)
+  -> its roles given (groups of the pool); counted once per account (counter#signup:{name})
+```
+
+- **Registering and being given roles are two steps for a named policy**, so that an account that existed before (the operator's own, one of the management center) is given the roles of an application the same way as one that just registered: signed in, by one request. The page that asks makes its credential anew after, so the roles are in the next token.
+- **A registration is given what the policy it was made under gives.** That is why the name is kept from `PreSignUp` to `PostConfirmation` (the pool hands the trigger the page's words at the first only): an address the general policy lists too, registering at the page of an application, gets no role of the management center.
+- **A row kept for a registration nobody confirms stays** (`signup#{user name}`): small, and overwritten when the address registers again. The list of users skips it like the counters.
+- **The route is under `/me`**, so the http api needs no route of its own (`POST /me/{proxy+}`), and the MFA rule of an account that must use it holds as for the others.
+- **The roles a policy gives must be groups of the pool** (`cognito.user_pool.groups`): the permission of a product is one (`product-cv`).
+
+### Where a confirmation link may lead
+
+`account_service.signup.return_url_list` names pages exactly (the management center); it is also the list of the callback urls of the federated app client. `return_url_pattern_list` names more pages by a pattern, for the link of a confirmation email only:
+
+```yaml
+return_url_pattern_list:
+  - pattern: https://{edge}/*/__gate/      # the way in of every target of the deployment service
+    label: an application of this site     # what the email calls the place (left out: service_label)
+```
+
+A `*` stands for one run of the path without `/`, never for a host (the ensure script refuses one there). The way in of a target is a page of the backend at every target (`@react-doc/backend_remote/aws/remote-deploy-aws.md#the-edge`), so a pattern over it never covers a page an account made. A person who registers at a way in of a product comes back to that way in, which says the address is confirmed and signs them in.
+
+### One person, one account
+
+The pool federates Google (`identity_providers`), and a person who signs in through it **is the account of its address**. The fourth moment the pool asks:
+
+```text
+PreSignUp_ExternalProvider    an identity of Google came in for the first time
+                              (the user name the pool gives it: Google_{its id at Google})
+  -> Google does not vouch for the address (email_verified)      refused: emailNotVerified
+  -> the account whose user name is the address, lower case:
+       there is one, never confirmed (a registration by password
+       nobody opened the link of)                                it is DELETED, and taken as none
+       there is none      the sign-up policy decides (way google); then an account is made:
+                          AdminCreateUser (no message), a password nobody knows set for good
+                          (CONFIRMED), its roles, its rows, counted
+       there is one       disabled: refused (accountDisabled)
+                          its address not confirmed: refused (emailNotVerified)
+  -> the identity bound to that account:
+       user table   google#{id} -> the user id of the account (identity_link; via cognito)
+       the pool     AdminLinkProviderForUser: a sign-in through Google is from now on a
+                    sign-in to this account (its subject, its groups)
+```
+
+- **Both orders end the same.** By a password first, then Google: the identity is bound to the account that is there, with no question of the policy (signing in a second way is not registering). Google first, then a password: `SignUp` of that user name is refused by the pool as taken, and the page offers to sign in; the account has a password nobody knows, so the person chooses one through the forgotten-password flow, which sends its code to the address.
+- **The key is the user name.** An account a person registers is named by its address in lower case, which `PreSignUp_SignUp` enforces. An account an admin issued under another user name is never bound to by an email: an address proves nothing about it.
+- **An unconfirmed registration is dropped, not bound.** Its password was chosen by whoever sent it. Binding Google to it and confirming it would hand the account of a person to a stranger who registered their address first; so it goes, and the account is made anew with a password nobody knows.
+- **The first sign-in after a binding fails once**: Cognito answers the sign-in during which the trigger bound the identity with *Already found an entry for username*. The binding is made; the page begins the same sign-in again, once, and is signed in.
+- **Our table knows the binding too**, not only the pool: the row `google#{id}` is what makes the user independent of who federates what, and is what a replacement of Cognito finds ([Another identity provider](#another-identity-provider)).
+
+### A session of another identity provider
+
+Cognito asks its MFA of no sign-in that came through another identity provider: it trusts the provider with its own. So "the session signed in after the authenticator app was turned on" does **not** mean "it passed MFA" for such a session, and the rule every service applies would be wrong for it.
+
+```text
+the app client doc_federated signs in through Google and in no other way
+  -> a token of it says, by its client_id, how its session began
+  -> claims_is_federated(claims, client_id_federated_list)          user_identity_util.py
+  -> mfa_access_get: where MFA is asked (of the account, or by a service) and the app is on,
+     a federated session is signInRequired whatever its auth_time          -7 mfaSignInRequired
+     ("sign in with the password and the code")
+  -> the admin routes of the account service refuse a federated session the same way
+```
+
+- **Safe by default.** A sub-project reads the app clients it accepts from `app_client_ids` of `config_gen.yaml`, which never lists a federated one. It accepts the tokens of one only by also reading `app_client_federated_ids`, which is the same step as telling its MFA rule about them (`/aws_utils/service_architect_util.py` `service_auth_build`: the services of the remote backend; `_doc_page_storage/config_gen.py`). A service that was not taught refuses such a session at its door (401), which is the right answer for it.
+- **Why the client and not a claim.** Nothing else in an access token says how its session began: the scopes of a token can be asked narrower by whoever asks. A client that has no other way in cannot be talked into one.
+
+## Another identity provider
+
+Cognito can be replaced by an external identity service (Clerk, Auth0, a server of one's own). What a replacement touches, and what it does not:
+
+```text
+                          what it is today                     with another identity service
+the page                  the auth kind cognito                another auth kind (a package of react-doc):
+                          (react-doc package aws-utils)        @react-doc/main/doc_page_impl_auth.md
+                                                               #another-identity-provider
+a token                   an access token of the pool          a signed JWT of that service
+the door of a service     API Gateway jwt authorizer:          the same authorizer, its issuer and audience
+                          issuer the pool, audience its        those of that service (config of the
+                          app clients                          sub-project: cognito_issuer, client ids)
+token -> user             user_identity_util.user_resolve:     the same, with the auth system of that
+                          cognito#{sub} -> user id             service: {system}#{its user id} -> user id
+roles of an account       groups of the pool, read from        a claim of its token (what that service is
+                          cognito:groups of the token          told to put there), read by a function of
+                                                               the same shape as claims_group_list
+passed a second factor    profile row (mfa_required,           the same profile row, kept in step by
+                          mfa_enabled_time) + auth_time        whatever replaces the account service;
+                          of the token, the federated          a claim of that service saying how the
+                          client list                          session was verified
+accounts                  this sub-project: the account        that service's own console, and a small
+                          service, its console, its trigger    backend for what is ours (below)
+```
+
+**What does not change**: every service of this repository. Each is handed two functions and a config, and knows no Cognito: `role_list_get(claims)` and `user_get(claims)` (`remote_service_util.RemoteService`, and the same two in `_doc_page_storage`), wired in its `lambda_function.py`; `config.auth` (the issuer and the clients it trusts). The user id, and everything kept under it, does not change either: an identity of the new service is **bound to the user it belongs to** (`identity_link(user_id, "clerk", its user id)`), by the address both vouch for, exactly as Google is bound today.
+
+**What a replacement has to bring**, which is what this sub-project is:
+
+1. tokens a service can check by itself (a JWT with a public key set), carrying the subject, the roles, and when and how the session signed in;
+2. the three decisions the pool asks of the account service today, at whatever hooks that service has (a webhook, a rule): may this address register (the sign-up policy, unchanged: `signup_policy_util.py` is pure), which account an identity is (one person, one account), what a new account is given (roles, the rows of the user table);
+3. the profile row kept true: `status` (a disabled account), the MFA fields;
+4. the routes of the auth contract a page uses that are ours and not the identity service's (`/me`, the requests for an account), or their equivalents in the new kind.
+
+**What is Cognito's alone**, and goes with it: `ensure_cognito.py`, `backend/user_pool.py` (every admin call on the pool), the trigger events of `backend/pool_trigger.py` (its decisions stay: they are written against a pool it is handed, not against boto3), the confirmation link, the federated client.
+
+Not built, and not needed until then: a second auth system resolved beside Cognito at once. `user_resolve` names `cognito`; a deployment with two issuers gives it the auth system of the token it was handed.
+
 ## Ensuring and Deleting
 
 ```text
 ensure_architect.py
-  -> user pool        pool -> MFA -> resource servers -> app clients -> public sign-up -> groups
+  -> user pool        pool -> MFA -> resource servers -> identity providers -> app clients
+                      -> public sign-up switched OFF when the config says so -> groups
                       -> users of the config (a new one is sent an invitation) -> their groups -> domain
   -> user table       the table, the rows of the config users
-  -> account service  request table (+ time to live) -> role -> lambda -> http api (authorizer, routes,
-                      stage, lambda permission) -> rate limits
+  -> account service  request table (+ time to live) -> role -> lambda
+                      -> the pool may invoke it; it is the trigger of the pool (PreSignUp,
+                         CustomMessage, PostConfirmation); THEN public sign-up switched on, when
+                         the config says so
+                      -> http api (authorizer, routes, stage, lambda permission) -> rate limits
+                      -> what holds for registering is said (the policy, where it is read, what
+                         would not work)
   -> prints the auth provider block, saved in config_gen.yaml as auth_provider
 ```
 
@@ -310,6 +552,47 @@ ensure_architect.py
 **A denied AWS call does not end the script.** The deploy user is allowed a limited set of actions. When a call is denied, the script records the action and the resource, leaves out only the steps that depend on it, and prints the list at its end together with the IAM statements that allow them; it then exits with the code 2. Running it again after the permission is added does the rest. Nothing is ever reached another way. The steps a person takes to allow it are in `/doc/aws_oa_impl.md#giving-the-deploy-user-a-permission`.
 
 `ensure_architect.py --delete all` removes the account service (with the log group of its function), the user table and the user pool **with every account in it**, after the typed confirmation; `--assume-prefix` names another prefix than the one in the config.
+
+**Public sign-up is never on without the trigger.** A pool is made taking no registration whatever its config says; `ensure_cognito.py` only ever switches it off; the account service stage switches it on, after the function is the trigger of the pool. So no moment exists at which the pool takes a registration nothing decides.
+
+### Letting people register
+
+```text
+1. the groups a new account is given exist: cognito.user_pool.groups (doc-page-user)
+2. the sign-up policy: account_service.signup
+     policy_source: config   and   policy: { mode: allowList, wayList: [password], allowList: [...], roleList: [...] }
+   or
+     policy_source: shared   and the section signUp of /_doc_page_config (its ensure script run first)
+3. account_service.signup.return_url_list: the pages a confirmation link may lead to
+4. cognito.user_pool.self_signup_enabled: true
+5. python3 ensure_architect.py        it says at its end what holds for registering
+   python3 check_deploy.py            a throwaway account registers, through the pool and its trigger
+```
+
+Changing the mode or the allow list afterwards: with `policy_source: shared`, the ensure script of `/_doc_page_config` alone; with `config`, this one.
+
+### Google as an identity provider
+
+```text
+1. Google Cloud console -> APIs & Services -> OAuth consent screen (once), then
+   Credentials -> Create credentials -> OAuth client ID -> Web application
+     Authorized redirect URI:
+       https://{domain.prefix}.auth.{region}.amazoncognito.com/oauth2/idpresponse
+   -> a client id and a client secret
+2. config.0.yaml (git-ignored: the secret never goes into config.yaml):
+     cognito.user_pool.identity_providers.google: { client_id: "…", client_secret: "…" }
+3. the sign-up policy has the way: wayList: [password, google]
+4. python3 ensure_architect.py
+     -> identity provider created: Google
+     -> app client created: doc_federated    (its callback urls: return_url_list)
+     -> the auth provider block it prints has "federated": the page shows "Continue with Google"
+5. every service that should serve a session of Google is ensured once more, so its door takes
+   the tokens of doc_federated and its MFA rule knows them:
+     _doc_page_storage, _doc_page_code, _doc_page_vault, _doc_page_deploy
+   then the page is made again: _doc_page_center/ensure_frontend.py
+```
+
+The deploy user needs `cognito-idp:DescribeIdentityProvider`, `CreateIdentityProvider` and `UpdateIdentityProvider` on the pool for step 4 ([the policy](#iam-policy-of-the-deploy-user)).
 
 ### First use by the owner
 
@@ -339,7 +622,8 @@ After step 4 the owner is asked for the code of the authenticator app at every s
 
 | item | what |
 |---|---|
-| `rule` | no AWS: the MFA rule of the shared module (`mfa_access_get`, `mfa_refusal_get`), from profile rows and claims: `auth_time` as text, as a number, missing; each case of the rule; a sign-in within the second of the requirement |
+| `rule` | no AWS: the MFA rule of the shared module (`mfa_access_get`, `mfa_refusal_get`), from profile rows and claims: `auth_time` as text, as a number, missing; each case of the rule; a sign-in within the second of the requirement; a session another identity provider signed in |
+| `signup` | no AWS: registering, decided by `backend/pool_trigger.py` over a stand-in of the pool and the user table in memory (`/aws_utils/dynamo_memory_util.py`), with the events the pool sends: the policy before an account is made, the confirmation link (a listed page, never one a page made up), the roles and rows of a confirmed account, an identity of Google bound to the account of its address in both orders, an unconfirmed registration dropped, one identity never bound to two users, the cap |
 | `cognito` | a temporary user pool: its settings are the configured ones; ensuring again changes nothing |
 | `user-table` | a temporary user table: the rows of the shared module, including a user from before profile rows; a change of a profile shows at the next `user_resolve` (only the user id is cached) |
 | `account` | the account service: temporary pool, tables and lambda. Every route of the contract is called by invoking the lambda with the claims API Gateway would pass (as text, `auth_time` the one of the user's real access token). The test users sign in the way a page does (public json api of Cognito, no AWS credentials), and turn on authenticator apps, whose codes the test computes. Its flows can be selected alone: `public`, `me`, `refusal`, `format`, `admin` |
@@ -366,9 +650,18 @@ check_deploy.py
        -> turns its authenticator app on, signs in again with its code
        -> requires MFA of itself: its session of before -7 mfaSignInRequired, a session begun with its
           code served (the auth_time API Gateway passes is read), the requirement lifted
+  -> registering, through the deployed pool and its trigger: a throwaway account with an address
+     of the mailbox simulator of aws (success+…@simulator.amazonses.com: its mail is read by nobody)
+       -> an address the policy does not let in is refused before anything is made
+       -> registered, it is no user yet and cannot sign in
+       -> the email the trigger writes is a link to a page the deployment lists
+       -> confirmed at the maintenance door (the click, stood in for), it signs in and holds the
+          roles of the policy in its first token
   -> always, also after a failed check: each temporary user removes itself with its own token,
      and its rows of the user table are deleted
 ```
+
+The registering part needs the sign-up policy to let that address in: in the mode `allowList`, the list names `"@simulator.amazonses.com"`. Nobody can confirm such an account by its link (the mail goes nowhere), so the entry opens nothing. What the check cannot do is open a real link: the code of a confirmation email is known to the inbox alone. That step is a person's, once.
 
 The temporary account admin is an account admin of the real pool for about a minute; its password and the key of its app are never printed nor kept. It never touches a configured user of the pool, nor another throwaway account (`test_user.py` names its accounts the same way: `{name_prefix}-temp-{time}`). A temporary user that could not be removed (its sign-in failed, so it has no token) is named by the script and removed by `test.py --clean`.
 
@@ -409,6 +702,9 @@ What `ensure_architect.py` and `test.py` of this sub-project call. Attach as an 
         "cognito-idp:DescribeUserPoolClient",
         "cognito-idp:CreateUserPoolClient",
         "cognito-idp:UpdateUserPoolClient",
+        "cognito-idp:DescribeIdentityProvider",
+        "cognito-idp:CreateIdentityProvider",
+        "cognito-idp:UpdateIdentityProvider",
         "cognito-idp:ListGroups",
         "cognito-idp:CreateGroup",
         "cognito-idp:UpdateGroup",
@@ -487,9 +783,10 @@ Notes:
 
 - `ListUserPools`, `CreateUserPool` and `DescribeUserPoolDomain` are account-level actions, they only accept `Resource: "*"`. Every other Cognito action works on a pool arn. The pool-level resource is `userpool/*` because `test.py` makes temporary pools, whose ids are not known in advance.
 - **MFA of the pool** needs `GetUserPoolMfaConfig` and `SetUserPoolMfaConfig`. Without them the pool stays at MFA off, nobody can turn on an authenticator app, and so nobody passes the admin check of the account service.
+- **Registering needs nothing more of the deploy user**: the trigger is the function it already manages (`lambda:AddPermission` lets the pool invoke it, `UpdateUserPool` names it as the trigger), and what the trigger itself calls (`AdminSetUserPassword`, `AdminLinkProviderForUser`, `AdminConfirmSignUp`) belongs to the role of the function. The identity provider actions are called only when Google is configured.
 - `DeleteUserPool` is what removes a temporary pool at the end of a test, and the pool at `--delete all`. `UpdateGroup` is only called when the description of an existing group differs from the config. `AdminDeleteUser` is only called for a throwaway account that could not remove itself (by `check_deploy.py`, `test_user.py remove` without a password, and `test.py --clean`).
 - What the deploy user does **not** need: disabling, enabling, signing out or resetting a single account. Those belong to the account service role, which the ensure script creates with a policy naming the one pool and the two tables (`ensure_account_service.py` `role_policy_build`). `iam:PassRole` is what lets the deploy user give that role to the lambda.
 - API Gateway v2 has no fine-grained action names; access is controlled by http verb on the `apigateway:*` arn space.
 - `logs:DeleteLogGroup` removes the log group Lambda makes for a function at its first invocation, which deleting the function leaves behind: of the temporary function at the end of a test, of the deployed one at `--delete all`.
 - After saving a policy change, IAM can take a few minutes to propagate. If a freshly added action still returns AccessDeniedException, wait a bit and retry before assuming the policy is wrong.
-- How to find the account id: `/_1_asset_service/asset_service_impl.md#how-to-fill-account-id`. The account-level permissions shared by the test scripts of all sub-projects are in `/doc/aws_oa_impl.md#test-script-permissions`.
+- How to find the account id: `/_doc_page_asset/doc_page_asset_impl.md#how-to-fill-account-id`. The account-level permissions shared by the test scripts of all sub-projects are in `/doc/aws_oa_impl.md#test-script-permissions`.

@@ -1,0 +1,25 @@
+# management center config, example layer. authentic values go to
+# config.0.yaml (git-ignored). account-level config (aws credentials, region)
+# lives in /config/config.yaml + config.0.yaml.
+# the center has no backend of its own: it is a doc page of react-doc that
+# brings the portals of the three services of the remote backend, the account
+# of the person and an asset storage together, and a site that hosts it. what
+# it names (the user pool, the apis) is read from the config_gen.yaml of
+# _0_auth_cognito, _doc_page_deploy, _doc_page_vault, _doc_page_code and
+# _doc_page_storage.
+# what it is for: doc_page_center_req.md; how it is built: doc_page_center_impl.md.
+
+# unified name prefix of the aws resource instances of THIS sub-project (the
+# bucket and the distribution of its site): {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace). lowercase letters, digits and
+# hyphens only, no '--' inside. style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-doc-page-center
+
+doc_page_center:
+  frontend:
+    # the react-doc checkout that makes and builds the page, relative to this folder
+    react_doc_dir: ../../react-doc
+    # the price class of the cloudfront distribution of the site. every class
+    # includes north america + europe; PriceClass_200 is the cheapest one that
+    # adds asia (tokyo included)
+    price_class: PriceClass_200

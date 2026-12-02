@@ -12,7 +12,9 @@ What a browser page may rely on is fixed in the **auth contract** of react-doc:
 
 That document is the source of truth, and this sub-project is implemented to answer it, never the other way round. It covers:
 
-- **Signing in inside the page**: the page calls the public json api of the user pool itself (no redirect, no hosted page). This asks of the pool: MFA `OPTIONAL` with authenticator apps, accounts created by an administrator only; and of the app client the page uses (`doc`): no secret, password / SRP / refresh sign-in, token revocation, user existence errors hidden.
+- **Signing in inside the page**: the page calls the public json api of the user pool itself (no redirect, no hosted page). This asks of the pool: MFA `OPTIONAL` with authenticator apps; and of the app client the page uses (`doc`): no secret, password / SRP / refresh sign-in, token revocation, user existence errors hidden.
+- **Registering inside the page**, where the deployment lets people: an email and a password sent to the pool, a link by email that leads back to the page, the address confirmed there. This asks of the pool that it takes registrations **with the account service as its trigger**, which decides each one by the sign-up policy of the deployment.
+- **Signing in through another identity provider** the pool federates (Google), and being the same user as with a password of the same address: an app client of its own for such sessions, the identity bound to the account of its address.
 - **The account service**: every route, argument and answer, through which an **account admin** (a user in the group `account-admin` with MFA turned on) issues, changes, disables and deletes accounts, and a person without an account sends a request for one.
 - **Who is who**: root user, deploy user, account service role, account admin, user.
 - **First use** by the owner of a deployment.
@@ -23,7 +25,9 @@ A change of what the page and the backend promise each other is made in the cont
 
 - A **user** is a person as our services know it: a user id of our own, mapped to one or more identities in auth systems. Services key their data by the user id.
 - A **group** of the user pool is a grant. A token carries the groups of its user, and each service decides from them what the user may do.
-- Nobody can create an account for themselves. Accounts are issued by the ensure script (the first ones, from config) and by an account admin (through the account service).
+- Accounts are issued by the ensure script (the first ones, from config) and by an account admin (through the account service). A person makes an account by themselves only where the deployment lets them: **registering** is off unless its config turns it on, and is then decided for each registration by the **sign-up policy** (a mode: nobody, the addresses of an allow list, anybody up to a cap; the ways: a password, Google; the roles a new account is given).
+- **One person, one account.** A person who registers with a password and later signs in with Google of the same address, or the other way round, is one user: the same user id, the same data. Signing up a second way turns into signing in.
+- **The sign-up policy is config, read while the service runs**, so the mode and the allow list are changed without deploying anything: its own config, or, when the deployment says so, the section `signUp` of the shared config of the remote backend (`/_doc_page_config`).
 
 ```text
 Cognito User Pool
@@ -65,6 +69,8 @@ The architecture ensurement on cognito service should follow the following steps
 ```text
 ensure user pool (with its MFA setting)
        ↓
+ensure identity providers (Google, when its client id and secret are configured)
+       ↓
 ensure app client
        ↓
 disable public signup(in case self_signup_enabled==false)
@@ -76,9 +82,13 @@ ensure users
 ensure group memberships
 ```
 
-Then the user table with the rows of the configured users, then the account service. After ensuring, the script prints the values a page needs for an auth provider (`region`, `userPoolId`, `clientId`, `accountApiUrl`).
+Then the user table with the rows of the configured users, then the account service. Public signup is switched **on** by the account service stage only, after the function is attached to the pool as its trigger: a pool never takes a registration that nothing decides. After ensuring, the script prints the values a page needs for an auth provider (`region`, `userPoolId`, `clientId`, `accountApiUrl`).
 
 The deploy user holds limited permissions. A denied call must not be worked around: the script reports it with the IAM policy to attach, and running it again after the permission is added completes the rest.
+
+## Replaceable
+
+Cognito is what signs people in for the time being. The services of this repository must not be bound to it: each keys its data by a user id of our own, reads the roles of an account and whether its session passed a second factor through one shared reading, and is told which issuer of tokens it trusts by config. Replacing Cognito with an external identity service (Clerk, Auth0) must be a change of this sub-project and of config, and of no service's logic. Where the seams are, and what a replacement has to bring: `auth_cognito_impl.md#another-identity-provider`.
 
 ## Signing in through the hosted UI
 

@@ -10,8 +10,26 @@ cognito:
   user_pool:
     name: my-user-pool
     # false: accounts are created by an administrator only (the ensure script,
-    # or an account admin through the account service)
+    # or an account admin through the account service).
+    # true: the pool takes registrations. who may register is NOT said here: the
+    # sign-up policy says it (account_service.signup), applied by the pool trigger
+    # of the account service, and the pool is switched to take registrations only
+    # once that trigger is attached
     self_signup_enabled: false
+
+    # the identity providers the pool federates: a person signs in through one
+    # ("Continue with Google"), and is the same user as with a password of the
+    # same address (auth_cognito_impl.md#one-person-one-account).
+    # google: the client id and secret of an OAuth client made in the Google
+    # Cloud console (APIs & Services -> Credentials -> OAuth client ID, type Web
+    # application), with the authorized redirect URI
+    #   https://{domain.prefix}.auth.{region}.amazoncognito.com/oauth2/idpresponse
+    # left empty: Google is not offered, and nothing of it is made. the secret
+    # belongs in config.0.yaml (git-ignored), never here
+    identity_providers:
+      google:
+        client_id: ""
+        client_secret: ""
 
     # multi-factor authentication of the pool. mode: off | optional | required.
     # optional: a user who turned it on is asked for the code at every sign-in,
@@ -48,8 +66,9 @@ cognito:
         email: alice@example.com
         groups:
           - account-admin
-          # may use the code service (/_6_remote_code), which is used with MFA only
-          - remote-code
+          # may use the code, vault and deployment services (/_doc_page_code,
+          # /_doc_page_vault, /_doc_page_deploy), which are used with MFA only
+          - doc-page-manage
 
       - username: bob
         email: bob@example.com
@@ -79,12 +98,30 @@ cognito:
       # may use the admin routes of the account service, once it has MFA turned on
       - name: account-admin
         description: May issue, change and revoke accounts (needs MFA turned on)
-      # may use the doc storage service (/_5_doc_storage)
+      # may use the doc storage service (/_doc_page_storage)
       - name: doc-storage
         description: May use the doc storage service
-      # may use the code service (/_6_remote_code): repositories, commits, parses, libraries
-      - name: remote-code
-        description: May use the code service (repositories, commits, parses, libraries); it is used with MFA only
+      # runs the remote backend: the code service, and what every account shares
+      # (/_doc_page_code, _doc_page_vault, _doc_page_deploy); served with MFA only
+      - name: doc-page-manage
+        description: Runs the remote backend of react-doc (the code service, what every account shares); served with MFA only
+      # keeps vaults, doc pages, workspaces and deployments of its own
+      # (/_doc_page_vault, /_doc_page_deploy): the role an account that
+      # registered is given (the section signUp of /_doc_page_config)
+      - name: doc-page-user
+        description: Keeps vaults, doc pages, workspaces and deployments of its own at the remote backend of react-doc
+      # the permission of a product of the deployment service (/_doc_page_deploy):
+      # an account holding it is let in at the targets of that product. given by
+      # the named sign-up policy of the product (signUp.policyByName of
+      # /_doc_page_config), or by an account admin. one role per product
+      - name: product-example
+        description: May use the product Example of the remote backend of react-doc
+
+    # groups that are gone: deleted from the pool with every membership of them. a group
+    # renamed is its new name in groups and its old name here
+    groups_removed:
+      # the role of the remote backend before it was named doc-page-manage
+      - remote-code
 
     resource_servers:
       - identifier: api
@@ -132,6 +169,37 @@ cognito:
           id_token_minute: 60
           refresh_token_day: 30
 
+      # the client of a session another identity provider signed in ("Continue with
+      # Google"): it signs in through the providers it names and no other way, so
+      # a token of it says how its session began. such a session never passed the
+      # MFA of the pool, which every service accepting its tokens knows
+      # (auth_cognito_impl.md#a-session-of-another-identity-provider). it is made
+      # only once the pool has the providers it names (identity_providers above).
+      # its callback urls are account_service.signup.return_url_list.
+      doc_federated:
+        generate_secret: false
+        identity_providers:
+          - Google
+        # a session is kept fresh as that of the client doc; no password ever goes to this client
+        explicit_auth_flows:
+          - ALLOW_REFRESH_TOKEN_AUTH
+        oauth:
+          flows:
+            - authorization_code
+          scopes:
+            - openid
+            - email
+            - profile
+            # what lets the page ask the pool about the account signed in (its
+            # authenticator app, its password), as with a session of the client doc
+            - aws.cognito.signin.user.admin
+        is_token_revocation_enabled: true
+        is_user_existence_error_hidden: true
+        token_validity:
+          access_token_minute: 60
+          id_token_minute: 60
+          refresh_token_day: 30
+
 # the account service: http api + lambda through which an account admin
 # issues, changes and revokes accounts, and a person asks for one
 # (auth_cognito_impl.md#account-service).
@@ -140,6 +208,10 @@ account_service:
     # app client (of the user pool above) a page signs in with; its id is
     # what GET /status answers and what the ensure script prints
     app_client: doc
+    # app client of a session another identity provider signed in (it names
+    # them: identity_providers of the client). accepted by the api once it is
+    # made, and told to the page (auth.federated of GET /status)
+    app_client_federated: doc_federated
     # app clients whose access tokens the api accepts
     app_client_accepted_list:
       - doc
@@ -160,6 +232,45 @@ account_service:
     # a request left unanswered is dropped after this many days
     ttl_day: 30
 
+  # registering: a person makes an account by themselves
+  # (auth_cognito_impl.md#registering). it needs
+  # cognito.user_pool.self_signup_enabled, and is decided for each registration
+  # by the sign-up policy, which the pool trigger of the service applies.
+  signup:
+    # where the sign-up policy is read:
+    #   config   the policy below
+    #   shared   the section signUp of the shared config of the deployment
+    #            (/_doc_page_config), read while the service runs, so it is
+    #            changed there without deploying this service again; the policy
+    #            below holds while the deployment has no such section
+    policy_source: config
+    # the sign-up policy, in the shape of the section signUp of the shared config
+    # (@react-doc/backend_remote/config/doc/README.md#signup):
+    #   mode: closed | allowList | open, wayList: [password, google],
+    #   allowList: [an address, or "@" + a domain], accountCountMax, roleList
+    policy:
+      mode: closed
+    # the pages a person may be sent back to: where the link of a confirmation
+    # email leads, and where another identity provider sends a person back
+    # after signing in (the callback urls of the client app_client_federated).
+    # exact addresses: a page asks to be the one a link leads to, and is taken
+    # only when it is listed; the first one is used otherwise
+    return_url_list:
+      - https://center.example.com/
+    # more pages the link of a confirmation email may lead to, as patterns: a "*"
+    # stands for one run of characters without "/", in the path only (a host is
+    # written whole). for the ways in of the targets of the deployment service
+    # (/_doc_page_deploy), where a person registers for a product:
+    # {edge}/{target key}/__gate/ is a page of the backend at every target, never
+    # one an account made. label: what the email calls the place, for a link the
+    # pattern covers (left out: service_label). another identity provider sends a
+    # person back to exact addresses only (return_url_list above)
+    return_url_pattern_list:
+      - pattern: https://edge.example.com/*/__gate/
+        label: an application of this site
+    # what a confirmation email calls the place a person registered at
+    service_label: the management center
+
   # true: cognito emails the invitation (user name + temporary password) of a
   # new account and the code of a password reset. false: no email leaves, so
   # accounts are created silently and a password reset is refused (the test
@@ -178,7 +289,9 @@ account_service:
 
   lambda:
     runtime: python3.12
-    memory_mb: 256
+    # the pool waits 5 seconds for an answer of its trigger, the start of a
+    # new execution environment included: more memory is a faster start
+    memory_mb: 512
     # listing users asks cognito about every user of the pool
     timeout_sec: 30
 

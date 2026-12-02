@@ -1,9 +1,18 @@
 # ensure the cognito resources on aws match the local config, following steps:
 #   ensure user pool -> ensure mfa -> ensure resource servers
-#   -> ensure app clients -> disable public signup -> ensure groups
-#   -> ensure users -> ensure group memberships -> ensure domain
+#   -> ensure identity providers -> ensure app clients -> disable public
+#   signup (when the config says so) -> ensure groups
+#   -> ensure users -> ensure group memberships -> remove the groups the config
+#   names as removed -> ensure domain
 # resource servers are ensured before app clients because app client oauth
-# scopes like api/read only exist after resource server 'api' is created.
+# scopes like api/read only exist after resource server 'api' is created; and
+# identity providers before them because a client names the ones it signs in
+# through.
+#
+# public signup is only ever switched OFF here. switching it on belongs to the
+# account service (ensure_account_service.py), after its pool trigger is
+# attached: the trigger is what decides who may register, so the pool never
+# takes registrations without it.
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # after ensuring, user pool id and app client ids are saved to config_gen.yaml.
@@ -187,9 +196,9 @@ def user_pool_ensure(client, pool_config):
         params = {
             "PoolName": pool_name,
             "Policies": {"PasswordPolicy": password_policy},
-            "AdminCreateUserConfig": {
-                "AllowAdminCreateUserOnly": not pool_config["self_signup_enabled"]
-            },
+            # a pool is made taking no registration, whatever the config says: it is
+            # switched to take them once the pool trigger is attached (public_signup_ensure)
+            "AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True},
             # needed so account recovery (forgot password) can send email codes
             "AutoVerifiedAttributes": ["email"],
         }
@@ -206,17 +215,107 @@ def user_pool_ensure(client, pool_config):
     return pool_id
 
 
-def public_signup_ensure(client, pool_id, pool_config):
+def public_signup_ensure(client, pool_id, pool_config, is_enable_allowed=False):
+    """whether the pool takes registrations (self_signup_enabled). it is
+    switched off as soon as the config says so. it is switched ON only by a
+    caller that attached the pool trigger first (is_enable_allowed: the
+    account service), since the trigger decides who may register."""
     admin_only = not pool_config["self_signup_enabled"]
     pool = client.describe_user_pool(UserPoolId=pool_id)["UserPool"]
     current = pool["AdminCreateUserConfig"]["AllowAdminCreateUserOnly"]
     if current == admin_only:
         print(f"public signup: {'disabled' if admin_only else 'enabled'}, ok")
         return
+    if not admin_only and not is_enable_allowed:
+        print("public signup: to be enabled, left disabled until the pool trigger of the account service is attached")
+        return
     user_pool_update(
         client, pool, {"AdminCreateUserConfig": {"AllowAdminCreateUserOnly": admin_only}}
     )
     print(f"public signup: set to {'disabled' if admin_only else 'enabled'}")
+
+
+def pool_trigger_ensure(client, pool_id, lambda_arn, source_list):
+    """the function the pool asks at each of the trigger sources of
+    source_list (PreSignUp, CustomMessage, PostConfirmation). a trigger of
+    another source the pool has is left as it is."""
+    pool = client.describe_user_pool(UserPoolId=pool_id)["UserPool"]
+    current = pool.get("LambdaConfig") or {}
+    desired = dict(current, **{source: lambda_arn for source in source_list})
+    if current == desired:
+        print(f"pool trigger: {', '.join(source_list)}, ok")
+        return
+    # the whole mapping is sent: update_user_pool replaces LambdaConfig as one value
+    pool["LambdaConfig"] = desired
+    user_pool_update(client, pool, {})
+    print(f"pool trigger: set for {', '.join(source_list)}")
+
+
+def pool_arn_get(client, pool_id):
+    return client.describe_user_pool(UserPoolId=pool_id)["UserPool"]["Arn"]
+
+
+# --------------------------------------------------------- identity providers
+
+# an identity provider of the config -> what cognito calls it, and how its
+# attributes become those of the pool. the pool trigger needs the email and
+# whether the provider vouches for it (backend/pool_trigger.py)
+IDENTITY_PROVIDER_SPEC = {
+    "google": {
+        "name": "Google",
+        "type": "Google",
+        "scope_default": ["openid", "email", "profile"],
+        "attribute_mapping": {"email": "email", "email_verified": "email_verified", "name": "name", "username": "sub"},
+    },
+}
+
+
+def identity_providers_ensure(client, pool_id, providers_config):
+    """the identity providers the pool federates (Google), from
+    identity_providers of the config. one whose client_id is empty is not
+    configured: it is not made, and one the pool has is left as it is.
+    returns the names (as cognito calls them) of the providers the pool has
+    of those the config names."""
+    name_list = []
+    for key, provider_config in (providers_config or {}).items():
+        spec = IDENTITY_PROVIDER_SPEC.get(key)
+        if spec is None:
+            raise ValueError(f"identity_providers.{key}: no such identity provider (the ones known: {', '.join(IDENTITY_PROVIDER_SPEC)})")
+        client_id = str((provider_config or {}).get("client_id") or "")
+        client_secret = str((provider_config or {}).get("client_secret") or "")
+        try:
+            existing = client.describe_identity_provider(UserPoolId=pool_id, ProviderName=spec["name"])["IdentityProvider"]
+        except client.exceptions.ResourceNotFoundException:
+            existing = None
+        if not client_id or not client_secret:
+            print(f"identity provider {spec['name']}: not configured (client_id and client_secret of identity_providers.{key})"
+                  + (", the one of the pool is left as it is" if existing else ""))
+            if existing:
+                name_list.append(spec["name"])
+            continue
+        details = {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "authorize_scopes": " ".join(provider_config.get("scopes") or spec["scope_default"]),
+        }
+        if existing is None:
+            client.create_identity_provider(
+                UserPoolId=pool_id, ProviderName=spec["name"], ProviderType=spec["type"],
+                ProviderDetails=details, AttributeMapping=spec["attribute_mapping"],
+            )
+            print(f"identity provider created: {spec['name']}")
+        else:
+            details_current = existing.get("ProviderDetails") or {}
+            is_same = all(details_current.get(name) == value for name, value in details.items()) and existing.get("AttributeMapping") == spec["attribute_mapping"]
+            if is_same:
+                print(f"identity provider already exists: {spec['name']}, ok")
+            else:
+                client.update_identity_provider(
+                    UserPoolId=pool_id, ProviderName=spec["name"], ProviderDetails=details, AttributeMapping=spec["attribute_mapping"],
+                )
+                print(f"identity provider updated: {spec['name']}")
+        name_list.append(spec["name"])
+    return name_list
 
 
 # ------------------------------------------------------------------------ mfa
@@ -342,6 +441,22 @@ def resource_servers_ensure(client, pool_id, servers_config):
 # ---------------------------------------------------------------- app clients
 
 
+def app_clients_config_build(config):
+    """the app clients of the config. the one the account service names as
+    its federated client (account_service.cognito.app_client_federated) comes
+    back to the addresses a person may be sent back to
+    (account_service.signup.return_url_list): one list says both."""
+    clients_config = dict(config["cognito"]["user_pool"].get("app_clients", {}))
+    service_config = config.get("account_service") or {}
+    name_federated = (service_config.get("cognito") or {}).get("app_client_federated")
+    if name_federated and name_federated in clients_config:
+        clients_config[name_federated] = dict(
+            clients_config[name_federated],
+            callback_urls=list((service_config.get("signup") or {}).get("return_url_list") or []),
+        )
+    return clients_config
+
+
 def app_client_find(client, pool_id, client_name):
     paginator = client.get_paginator("list_user_pool_clients")
     for page in paginator.paginate(UserPoolId=pool_id, MaxResults=60):
@@ -370,7 +485,8 @@ def app_client_desired_build(client_name, client_config):
     oauth_flow_list = [OAUTH_FLOW_MAP[f] for f in oauth.get("flows", [])]
     desired = {
         "ClientName": client_name,
-        "SupportedIdentityProviders": ["COGNITO"],
+        # a client that names identity providers signs in through them only
+        "SupportedIdentityProviders": list(client_config.get("identity_providers") or ["COGNITO"]),
         "CallbackURLs": client_config.get("callback_urls", []),
         "LogoutURLs": client_config.get("logout_urls", []),
         "AllowedOAuthFlowsUserPoolClient": bool(oauth_flow_list),
@@ -396,9 +512,27 @@ def app_client_desired_build(client_name, client_config):
     return desired
 
 
-def app_clients_ensure(client, pool_id, clients_config):
+def app_client_is_federated(client_config):
+    """a client that signs in through other identity providers only: its
+    sessions never passed the MFA of the pool, and its ids are kept apart
+    (app_client_federated_ids of config_gen.yaml)."""
+    return bool(client_config.get("identity_providers")) and "COGNITO" not in client_config["identity_providers"]
+
+
+def app_clients_ensure(client, pool_id, clients_config, provider_name_list=()):
+    """returns ({name: id} of the clients a person signs in to directly,
+    {name: id} of the ones that sign in through other identity providers).
+    a client naming an identity provider the pool has not is not made."""
     client_ids = {}
+    client_federated_ids = {}
     for client_name, client_config in clients_config.items():
+        provider_missing_list = [
+            name for name in client_config.get("identity_providers") or [] if name != "COGNITO" and name not in provider_name_list
+        ]
+        if provider_missing_list:
+            print(f"app client {client_name}: not made, the pool has no identity provider {', '.join(provider_missing_list)}")
+            continue
+        target_ids = client_federated_ids if app_client_is_federated(client_config) else client_ids
         desired = app_client_desired_build(client_name, client_config)
         client_id = app_client_find(client, pool_id, client_name)
 
@@ -410,7 +544,7 @@ def app_clients_ensure(client, pool_id, clients_config):
             )
             client_id = resp["UserPoolClient"]["ClientId"]
             print(f"app client created: {client_name} ({client_id})")
-            client_ids[client_name] = client_id
+            target_ids[client_name] = client_id
             continue
 
         print(f"app client already exists: {client_name} ({client_id})")
@@ -444,8 +578,8 @@ def app_clients_ensure(client, pool_id, clients_config):
             client.update_user_pool_client(**params)
             print(f"  updated: {', '.join(diff_keys)}")
 
-        client_ids[client_name] = client_id
-    return client_ids
+        target_ids[client_name] = client_id
+    return client_ids, client_federated_ids
 
 
 # --------------------------------------------------------------------- groups
@@ -489,6 +623,29 @@ def groups_ensure(client, pool_id, groups_config):
             )
             if is_done:
                 print(f"group already exists: {group_name}, description updated")
+
+
+def groups_removed_ensure(client, pool_id, group_name_removed_list, groups_config):
+    """a group the config names as removed (groups_removed) is deleted from
+    the pool, with every membership of it: a group renamed is the new one
+    listed in groups and the old one listed here. a name that is also in
+    groups is left alone and said."""
+    name_kept_set = set(group_name_list(groups_config))
+    for group_name in group_name_removed_list:
+        if group_name in name_kept_set:
+            print(f"group {group_name} is in groups and in groups_removed: kept")
+            continue
+        try:
+            client.get_group(UserPoolId=pool_id, GroupName=group_name)
+        except client.exceptions.ResourceNotFoundException:
+            print(f"group already removed: {group_name}")
+            continue
+        is_done, _ = step_try(
+            f"the group {group_name} removed (it is listed in groups_removed)",
+            client.delete_group, UserPoolId=pool_id, GroupName=group_name,
+        )
+        if is_done:
+            print(f"group removed: {group_name}")
 
 
 # ---------------------------------------------------------------------- users
@@ -585,11 +742,19 @@ def cognito_ensure():
         action_also_list=MFA_ACTION_LIST,
     )
     resource_servers_ensure(client, pool_id, pool_config.get("resource_servers", []))
-    client_ids = app_clients_ensure(client, pool_id, pool_config.get("app_clients", {}))
+    is_provider_done, provider_name_list = step_try(
+        "the identity providers of the pool ensured (nobody signs in through one)",
+        identity_providers_ensure, client, pool_id, pool_config.get("identity_providers"),
+    )
+    provider_name_list = provider_name_list or []
+    client_ids, client_federated_ids = app_clients_ensure(
+        client, pool_id, app_clients_config_build(config), provider_name_list
+    )
     public_signup_ensure(client, pool_id, pool_config)
     groups_ensure(client, pool_id, pool_config.get("groups", []))
     users_ensure(client, pool_id, pool_config.get("users", []))
     group_memberships_ensure(client, pool_id, pool_config.get("users", []))
+    groups_removed_ensure(client, pool_id, pool_config.get("groups_removed", []), pool_config.get("groups", []))
 
     domain_prefix = None
     login_urls = {}
@@ -602,8 +767,14 @@ def cognito_ensure():
     config_gen = config_gen_load()
     config_gen["cognito"] = {
         "user_pool_id": pool_id,
+        # the clients a person signs in to directly: every service accepts their tokens
         "app_client_ids": client_ids,
+        # the clients that sign in through another identity provider: accepted only by a
+        # service that knows a session of one never passed MFA
+        "app_client_federated_ids": client_federated_ids,
+        "identity_provider_list": provider_name_list,
         "domain_prefix": domain_prefix,
+        "domain": f"{domain_prefix}.auth.{config['aws']['region_name']}.amazoncognito.com" if domain_prefix else "",
         "login_urls": login_urls,
     }
     config_gen_save(config_gen)
