@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- The way in of a target on this machine (../local_serve.py), in the place of the page the
+deployed edge answers at {target}/__gate/ (a doc page of react-doc that signs a visitor in with the
+user pool). Nobody signs in on this machine: every request is the one local user, so this page
+only does what follows the sign-in: it asks the deployment service for a token of the target,
+keeps it as a cookie of the target, and goes back to where the visitor wanted to go. A target that
+shows a product says its way in (the one asked for by ?gate=, or the default one) before it lets
+the local user in, who owns everything here. -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The way in</title>
+<style>
+	body { font: 15px/1.5 system-ui, sans-serif; margin: 0; padding: 48px 24px; color: #1f2933; background: #f6f7f9; }
+	main { max-width: 440px; margin: 0 auto; background: #fff; border: 1px solid #dde1e6; border-radius: 8px; padding: 24px 28px; }
+	h1 { font-size: 18px; margin: 0 0 8px; }
+	p { margin: 8px 0; }
+	.note { color: #5f6b7a; }
+	.error { color: #b42318; }
+</style>
+<main>
+	<h1 id="title">The way in</h1>
+	<p id="says" class="note">Asking who may see this site.</p>
+</main>
+<script>
+	const query = new URLSearchParams(location.search);
+	// the key of the target: in the address the edge sends a visitor to, else the word before __gate
+	const key = query.get('key') || (location.pathname.match(/\/([0-9a-z]+)\/__gate(\/|$)/) || [])[1] || '';
+	const gate = query.get('gate') || '';
+	const to = query.get('to') || '';
+	const says = (text, isError) => {
+		const element = document.getElementById('says');
+		element.textContent = text;
+		element.className = isError ? 'error' : 'note';
+	};
+	// the address of the target: this page lies at {target}/__gate/
+	const base = location.pathname.replace(/__gate\/.*$/, '');
+	(async () => {
+		const info = await (await fetch(`/gate/info?key=${encodeURIComponent(key)}&gate=${encodeURIComponent(gate)}`)).json();
+		if (info.code !== 0) return says(info.message || 'Nothing is at that address.', true);
+		const way = info.data.gate;
+		document.getElementById('title').textContent = (way && way.title) || info.data.name;
+		if (way) says(`${way.says || (info.data.product && info.data.product.says) || ''} (the way in "${way.key}": ${way.intent === 'signUp' ? 'registering' : 'signing in'}${way.policy ? `, under the sign-up policy ${way.policy}` : ''})`.trim());
+		const entered = await (await fetch('/gate/enter', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key, gate }) })).json();
+		if (entered.code !== 0) return says(entered.message, true);
+		document.cookie = `${entered.data.cookieName}=${entered.data.token}; Path=${base}; Max-Age=${entered.data.maxAgeSec}; SameSite=Lax`;
+		says('Let in as the user of this machine.');
+		location.replace(base + to);
+	})().catch((error) => says(String(error && error.message || error), true));
+</script>
+</html>

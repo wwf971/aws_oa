@@ -1,0 +1,151 @@
+# deployment service config, example layer. authentic values go to
+# config.0.yaml (git-ignored). account-level config (aws credentials, region)
+# lives in /config/config.yaml + config.0.yaml.
+# cognito ids and the user table name are not configured here: they are read
+# from ../_0_auth_cognito/config_gen.yaml. where the code service and the
+# vault service are reached is read from their config_gen.yaml.
+# what the service is for: doc_page_deploy_req.md; how it is built: doc_page_deploy_impl.md.
+
+# unified name prefix of all aws resource instances of THIS service (table,
+# buckets, lambdas, roles, api, the edge, the site of its portal). resource
+# names terminate it with the '--' separator: {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. a bucket name is unique across ALL aws accounts and holds
+# lowercase letters, digits and hyphens only, so the prefix does too.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-doc-page-deploy
+
+doc_page_deploy:
+  access:
+    # who the service serves, when the deployment has no shared config: with
+    # one (/_doc_page_config, section access.serviceByName.deploy) the rules
+    # there hold, and are changed there. an account is served at a level when
+    # it satisfies ONE rule of it: it holds the role (a group of the user
+    # pool), and, where the rule says is_mfa_required, its session passed MFA.
+    # without the role of any rule: -8 roleRequired
+    #
+    # use: the portal of the service (what an account does with its own
+    # deployments)
+    use:
+      # an account that places deployments of its own
+      - { role: doc-page-user }
+      # whoever runs the backend (the role of the code service): with MFA only
+      - { role: doc-page-manage, is_mfa_required: true }
+    # system: what changes something every account shares (attaching a
+    # domain, giving an address to the site of a portal or to the api of a
+    # service). left out: the rules of use
+    system:
+      - { role: doc-page-manage, is_mfa_required: true }
+
+  # the limits answered by GET /status. they protect the bill of the aws
+  # account. sizes are in bytes
+  limit:
+    # how many environments, deployments and targets one account has
+    environment_count_max: 20
+    deployment_count_max: 50
+    target_count_max: 50
+    # how many builds one deployment keeps (an older one that is placed
+    # nowhere is dropped when a new one is made), and how many of them the
+    # overview lists
+    build_keep_max: 20
+    build_overview_max: 5
+    # how many builds of one account are not ended at once
+    build_open_count_max: 4
+    # the source of a build (a workspace and the doc pages it mounts): how
+    # many files, and their bytes together
+    source_file_count_max: 20000
+    source_size_max: 1073741824
+    # the bundle a builder makes: how many files, and its zip
+    bundle_file_count_max: 5000
+    bundle_size_max: 536870912
+    # how many members and roles one audience lists
+    member_count_max: 200
+    # how many addresses one account has
+    address_count_max: 50
+    # how many products one account has; how many parts (deployments, each at a
+    # path of its address) and how many ways in (pages a person signs in or
+    # registers at) one product has. the words of the ways in are told to the
+    # edge in one entry of a kilobyte
+    product_count_max: 20
+    product_part_count_max: 8
+    product_gate_count_max: 8
+    # how many actions of one account are open (queued or running) at once
+    action_open_count_max: 4
+    # how many ended actions one account keeps, with their logs
+    action_keep_max: 200
+
+  data:
+    # how long a signed url to download a part of a build is valid
+    url_expire_sec: 300
+    # how long the addresses an order gives a builder are valid (the source to
+    # read, the zip of a commit), and the address it puts its bundle to
+    upload_expire_sec: 3600
+
+  build:
+    # how long a builder may take with one build: one that says nothing by
+    # then is failed, and its builder is told so when it comes back
+    timeout_sec: 1800
+
+  gate:
+    # how long the cookie of a visitor of a target that not everybody sees
+    # holds: the visitor then goes through the way in again (signed in still,
+    # it is one redirect)
+    token_expire_sec: 43200
+
+  # domains (doc_page_deploy_impl.md#domains). off: the service attaches no
+  # domain, every address is a generated one, and its lambdas are given no
+  # permission of route 53 or the certificate manager
+  domain:
+    is_on: false
+
+  # request rate limit of the http api, enforced by api gateway before the
+  # lambda runs: requests per second on average, and how many at once
+  throttle:
+    rate_limit: 30
+    burst_limit: 60
+
+  lambda:
+    # the api function: answers a request within what api gateway waits (30 sec)
+    api:
+      runtime: python3.12
+      memory_mb: 1024
+      timeout_sec: 29
+    # the worker function: one action each (the source of a build read from
+    # the vault, a bundle placed at a target, a target removed, a domain
+    # attached). timeout_sec is the longest an action may take (lambda allows
+    # 900); ephemeral_storage_mb is its work folder (/tmp), which holds a
+    # source or a bundle unzipped beside its zip
+    worker:
+      runtime: python3.12
+      memory_mb: 2048
+      timeout_sec: 900
+      ephemeral_storage_mb: 4096
+
+  # the edge: the one cloudfront distribution every target is answered by
+  # (doc_page_deploy_impl.md#the-edge). every class includes north america +
+  # europe; PriceClass_200 is the cheapest one that adds asia (tokyo included)
+  edge:
+    price_class: PriceClass_200
+
+  # the portal and the page of the way in: doc pages of react-doc made for
+  # the deployment (doc_page_deploy_impl.md#the-portal)
+  frontend:
+    # the react-doc checkout that makes and builds the pages, relative to this folder
+    react_doc_dir: ../../react-doc
+    # the price class of the cloudfront distribution of the site of the portal
+    price_class: PriceClass_200
+
+  # a builder on this machine (builder_run.py)
+  builder:
+    # the name it is known by in the builds it makes
+    name: desk
+    # the react-doc checkout it builds with, relative to this folder
+    react_doc_dir: ../../react-doc
+    # how long one build may run on this machine before it is ended as failed
+    build_timeout_sec: 900
+    # folders of packages this builder brings beside its checkout, relative to
+    # this folder: a package a doc page names is found there by its name
+    # ({dir}/{name}/doc-package.yaml), as in the package/ folder of the
+    # checkout. such a package is "the builder's own": it is built from the
+    # folder as it is, whatever an environment says of it
+    package_dir_list: []
