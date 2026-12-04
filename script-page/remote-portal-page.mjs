@@ -34,13 +34,13 @@
 //                  page yet (default generated/site-page)
 //   --aws-oa DIR   the repository of the backends (default the one this folder is in)
 //
-// The routes of react-doc's asset api are run in node by the helpers of the asset service's page
-// scripts (/_doc_page_asset/script-page/page-script-util.mjs), so the objects are made by the code
+// The routes of react-doc's asset api are run in node by the helpers of the page scripts
+// (script-page/page-script-util.mjs), so the objects are made by the code
 // the page uses, never by hand.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from '../_doc_page_asset/script-page/page-script-util.mjs';
+import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from './page-script-util.mjs';
 
 const DIR_AWS_OA = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG_GEN_KEY_SITE = 'site_page';

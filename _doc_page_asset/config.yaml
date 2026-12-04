@@ -1,11 +1,11 @@
-# asset service config (the share service and the site), example layer.
+# doc page asset service config (the share service and the site), example layer.
 # authentic values go to config.0.yaml (git-ignored). account-level config
 # (aws credentials, region) lives in /config/config.yaml + config.0.yaml.
 # cognito ids (user pool id, app client ids) and the user table name are not
 # configured here: they are read from ../_0_auth_cognito/config_gen.yaml.
-# what the service answers: doc/share-contract.md; how it is built:
-# asset_service_impl.md. the old web drive of this sub-project is in legacy/
-# with its own config and prefix.
+# what the service answers: @react-doc-apps/file-transfer/doc/share-contract.md;
+# how it is built: doc_page_asset_impl.md. the old web drive of this sub-project
+# is in legacy/ with its own config and prefix.
 
 # unified name prefix of all aws resource instances of THIS service (buckets,
 # origin access control, lambda, role, api, distributions). resource names
@@ -14,7 +14,7 @@
 # prefix itself. a bucket name is unique across ALL aws accounts and holds
 # lowercase letters, digits and hyphens only, so the prefix does too.
 # style: {user alias}-{year}-{sub-project name}.
-name_prefix: alice123-2026-asset-service
+name_prefix: alice123-2026-doc-page-asset
 
 share:
   cognito:
@@ -40,6 +40,27 @@ share:
     # signs again what expired). s3 takes a request started before then
     url_put_expire_sec: 3600
 
+  # the public links of a canvas (doc/link-contract.md): a link is a row of a
+  # table and at most one schedule, so issuing one makes no aws resource
+  link:
+    cognito:
+      # the cognito groups that may issue links (the owner's routes /link/...):
+      # an account holding ANY of them (-8, reason groupRequired, without
+      # one). [] = every active account. the routes /share/... keep
+      # group_access above
+      group_access_list: [asset-service]
+    limit:
+      # the links of an account that are not revoked
+      link_count_max: 50
+    # how long a validity may last, in seconds (60 sec .. 366 days). the page
+    # offers 1 hour, 24 hours, 7 days, 30 days
+    duration_sec_min: 60
+    duration_sec_max: 31622400
+    # how long the service remembers a blob made, or let go of, through a link
+    # and named by no upload (yet), and an upload in parts begun through one
+    made_ttl_sec: 604800
+    upload_ttl_sec: 259200
+
   cloudfront:
     # the edge locations of every distribution (the site, each share).
     # cloudfront has no asia-only price class; every class includes north
@@ -61,6 +82,10 @@ share:
     timeout_sec: 29
 
   frontend:
-    # the react-doc repository whose cli builds the share page (share-page/)
-    # and the site (ensure_frontend.py). relative to this folder
+    # the react-doc repository whose cli builds the share page, the site and
+    # the link page (ensure_frontend.py). relative to this folder
     react_doc_dir: ../../react-doc
+    # the package file-transfer (react-doc-apps/file-transfer): the share page
+    # (share-page/), the scripts making the pages (script-page/), the ciphers.
+    # relative to this folder
+    package_dir: ../../react-doc-apps/file-transfer

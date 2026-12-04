@@ -2,7 +2,10 @@
 # route by route); the items say where they run:
 #
 #   local    (default) no aws at all: the service on in-memory stand-ins of the
-#            bucket and of cloudfront (test_memory.py). every route and every
+#            bucket and of cloudfront (test_memory.py), then the public links of a
+#            canvas (test_link.py: the link service on in-memory stand-ins of its
+#            table and scheduler, over the real storage service of
+#            /_doc_page_storage in memory, through its peer door). every route and every
 #            state (cloudfront's minutes are a call there), the answer shapes of
 #            the contract, the paths, sizes, limits and states that are refused,
 #            a step of aws that fails, cloudfront in states the service did not
@@ -33,6 +36,14 @@
 #            rewritten each run for the current temp resources.
 #   api      the DEPLOYED http api (ensure_architect.py must have been run), over
 #            https: the https part of check_deploy.py.
+#   link     the public links of the DEPLOYED service over https (test_link.py
+#            flow_link_live), as a page and a visitor reach them: a throwaway account
+#            of the user pool (groups doc-storage, asset-service) keeps a small drive
+#            at the storage service, issues a link of a canvas, and the visitor door is
+#            read and written through it without an account; a validity of a minute is
+#            waited for (two to three minutes in all). the account, its links, its
+#            space and its rows of the user table are removed at the end, also when
+#            a check failed.
 #
 # everything on aws is made and removed by this script and ensure_architect.py
 # (the temp stack through the same functions as the real one); an aws call
@@ -109,7 +120,7 @@ from test_flow import (
     share_ok,
 )
 
-ITEM_LIST = ["local", "backend", "api"]
+ITEM_LIST = ["local", "backend", "api", "link"]
 ITEM_LIST_DEFAULT = ["local"]
 
 # the role is reused, with its inline policy rewritten for the temp
@@ -164,6 +175,10 @@ def test_run(args):
         test_local()
     if "api" in item_list:
         test_api()
+    if "link" in item_list:
+        from test_link import flow_link_live
+
+        flow_link_live(config)
     if "backend" in item_list:
         test_backend(config, args.ready)
     denied_count = denied_report()
@@ -256,6 +271,11 @@ def test_local():
     step("local: the contract flow against the service on in-memory stand-ins")
     flow_local(FlowEnvLocal())
     test_local_door()
+    # the public links of a canvas (doc/link-contract.md): the link service on in-memory
+    # stand-ins, over the real storage service in memory (test_link.py)
+    from test_link import flow_link_local
+
+    flow_link_local()
 
 
 def test_local_door():

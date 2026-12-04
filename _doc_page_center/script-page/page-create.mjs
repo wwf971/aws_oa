@@ -22,13 +22,13 @@
 //   cd {react-doc}/main/frontend
 //   node --import tsx --import ./src/lib/node-test-register.js {this folder}/page-create.mjs [--out DIR] [--aws-oa DIR] [--react-doc DIR]
 //
-// The routes of react-doc's asset api are run in node by the helpers of the asset service's page
-// scripts (/_doc_page_asset/script-page/page-script-util.mjs), so the objects are made by the code
+// The routes of react-doc's asset api are run in node by the helpers of the page scripts
+// (/script-page/page-script-util.mjs), so the objects are made by the code
 // the page uses, never by hand.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from '../../_doc_page_asset/script-page/page-script-util.mjs';
+import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from '../../script-page/page-script-util.mjs';
 
 const DIR_SUB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIR_AWS_OA = path.resolve(DIR_SUB, '..');

@@ -3,7 +3,7 @@
 # calls only, so the same service runs against an in-memory bucket in the
 # local test (../test_memory.py has the same calls).
 #
-# what the keys are is in ../asset_service_impl.md#the-bucket.
+# what the keys are is in ../doc_page_asset_impl.md#the-bucket.
 
 import json
 

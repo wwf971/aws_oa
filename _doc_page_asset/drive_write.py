@@ -1,5 +1,5 @@
-# write into the drive of an account (doc/README.md), for the owner of the
-# deployment, without the account's password:
+# write into the drive of an account (@react-doc-apps/file-transfer/doc/README.md#writing-into-a-drive-from-outside-the-page),
+# for the owner of the deployment, without the account's password:
 #
 #   python3 drive_write.py legacy --username NAME
 #       the former web drive of the account (legacy/: its node table and asset
@@ -8,15 +8,23 @@
 #       uploaded folder an upload of a folder kept as it is. run again, it skips
 #       what it wrote before (each upload and group says which node it came from)
 #   python3 drive_write.py upload --username NAME --dir DIR [--group NAME]
-#       an upload prepared by script-page/upload-prepare.mjs (encrypted there, by
-#       the ciphers of the package), into a group of that name (made when missing)
+#       an upload prepared by script-page/upload-prepare.mjs of the package
+#       (encrypted there, by its ciphers), into a group of that name (made when missing)
 #   python3 drive_write.py share --username NAME --group NAME [--title TITLE]
-#       a temporary page of a group (doc/share-contract.md), recorded in the drive
+#       a temporary page of a group (share-contract.md of the package), recorded in the drive
+#   python3 drive_write.py clear --username NAME --page DIR [--yes]
+#       everything the account keeps in the drive of that doc page removed FOR
+#       GOOD: the public links of its canvases removed at the share service
+#       (link-contract.md of the package), its uploads in parts given up, its partition
+#       purged at the storage service (the rows and the bytes: every canvas,
+#       upload, holder, card and group of it). it says what it found and asks
+#       for the word `clear` first (--yes: asked by a script). the drive itself
+#       stays: the next thing put on it makes the partition again
 #
 #   --page DIR   the doc page whose drive is written: its drive object, the partition
 #                its type binds to the storage point, the space of that point (default:
 #                the doc page of the deployment, made for the run by site_page.py and
-#                removed after; its drive keeps the id recorded in config_gen.yaml)
+#                removed after; its drive keeps the id kept in page-id.yaml of the package)
 #
 # how: the storage service and the share service are asked through their own
 # lambda functions, with the identity of the account (its sub and its groups,
@@ -44,6 +52,7 @@ import yaml  # noqa: E402
 
 from aws_utils import config_load  # noqa: E402
 from aws_utils.time_text_util import time_text_get  # noqa: E402
+from config_gen import package_dir_get  # noqa: E402
 from site_page import site_page_made  # noqa: E402
 
 DIR_PROJECT = DIR_SELF.parent
@@ -84,7 +93,7 @@ def page_read(dir_page):
     """the drive of a doc page: { ownerRef, ownerTypeId, partition, space }"""
     dir_meta = dir_page / ".doc-page"
     if not dir_meta.exists():
-        raise DriveWriteError(f"{dir_page} is no doc page (run script-page/page-create.mjs)")
+        raise DriveWriteError(f"{dir_page} is no doc page (run script-page/page-create.mjs of the package)")
     point_list = (yaml.safe_load((dir_meta / "asset-storage.yaml").read_text()) or {}).get("storagePointList", [])
     point = next((one for one in point_list if one.get("type") == "aws-utils.remote"), None)
     if not point:
@@ -99,7 +108,7 @@ def page_read(dir_page):
         head = yaml.safe_load((dir_entry / "item.yaml").read_text())["versionIdHead"]
         entry = yaml.safe_load((dir_entry / f"{head}.yaml").read_text()) or {}
         type_decl = next((one for one in type_list if one.get("id") == entry.get("type")), None)
-        if not type_decl or "asset-service.drive" not in (type_decl.get("extendList") or []):
+        if not type_decl or "file-transfer.drive" not in (type_decl.get("extendList") or []):
             continue
         partition = next((one["id"] for one in type_decl.get("partitionList", []) if one.get("storagePoint") == point["id"]), None)
         if not partition:
@@ -111,7 +120,7 @@ def page_read(dir_page):
             "space": (point.get("config") or {}).get("space") or point["id"],
             "name": entry.get("name", ""),
         }
-    raise DriveWriteError(f"{dir_page} has no drive (an object of a type extending asset-service.drive)")
+    raise DriveWriteError(f"{dir_page} has no drive (an object of a type extending file-transfer.drive)")
 
 
 # ------------------------------------------------------------- aws, as the account
@@ -142,8 +151,8 @@ class Context:
         }
         self.username = username
         self.group_list = group_list
-        self.storage_lambda = gen_load("_5_doc_storage")["doc_storage"]["lambda_function"]
-        self.share_lambda = gen_load("_1_asset_service")["share"]["lambda_function"]
+        self.storage_lambda = gen_load("_doc_page_storage")["doc_page_storage"]["lambda_function"]
+        self.share_lambda = gen_load("_doc_page_asset")["share"]["lambda_function"]
 
 
 def lambda_call(ctx, function_name, method, route, args=None):
@@ -474,7 +483,7 @@ def share_run(ctx, drive, group_name, title):
             cipher_id_list.append(cipher["id"])
     cipher_list = []
     for cipher_id in cipher_id_list:
-        file = DIR_SELF / "comp-mdx" / "cipher" / "source" / f"{cipher_id}.js"
+        file = package_dir_get(config_load(DIR_SELF)) / "comp-mdx" / "cipher" / "source" / f"{cipher_id}.js"
         if not file.exists():
             raise DriveWriteError(f"no source of the cipher {cipher_id} in the package")
         source = file.read_text()
@@ -528,12 +537,67 @@ def share_run(ctx, drive, group_name, title):
     return published
 
 
+# ------------------------------------------------------------------- clearing
+
+
+def call_or_none(ctx, function_name, method, route, args=None):
+    """a call whose refusal is told, not raised: -> (data, None) | (None, why)"""
+    try:
+        return lambda_call(ctx, function_name, method, route, args), None
+    except DriveWriteError as error:
+        return None, str(error)
+
+
+def clear_run(ctx, page, is_confirmed):
+    """everything the account keeps in the drive of the page, removed for good"""
+    listed, why = call_or_none(ctx, ctx.storage_lambda, "GET", "/partition/list", {"space": page["space"]})
+    partition_list = [
+        one for one in ((listed or {}).get("partitionList") or [])
+        if one.get("ownerRef") == page["ownerRef"] and one.get("partition") == page["partition"]
+    ]
+    if why:
+        print(f"  the space {page['space']} of the account: {why}")
+    link_data, link_why = call_or_none(ctx, ctx.share_lambda, "GET", "/link/list", {"space": page["space"], "ownerRef": page["ownerRef"], "partition": page["partition"]})
+    link_list = (link_data or {}).get("linkList") or []
+    print(f"  partitions of the drive at the storage service: {len(partition_list)}" + "".join(
+        f"\n    {one['partitionId']}  revision {one.get('revision')}  {one.get('itemCount', '?')} items  {one.get('size', '?')} bytes{'  (marked deleted)' if one.get('isDeleted') else ''}" for one in partition_list))
+    print(f"  public links of its canvases: {len(link_list)}" + (f" (not asked: {link_why})" if link_why else ""))
+    if not partition_list and not link_list:
+        print("  nothing to clear")
+        return
+    if not is_confirmed:
+        word = input("  this cannot be taken back. type `clear` to remove them for good: ").strip()
+        if word != "clear":
+            raise DriveWriteError("not confirmed: nothing was removed")
+    for link in link_list:
+        lambda_call(ctx, ctx.share_lambda, "POST", "/link/remove", {"linkId": link["linkId"]})
+        print(f"  removed the link {link['linkId']} ({link.get('state')}, canvas {link.get('canvas')})")
+    for partition in partition_list:
+        partition_id = partition["partitionId"]
+        if not partition.get("isDeleted"):
+            uploads, upload_why = call_or_none(ctx, ctx.storage_lambda, "GET", "/data/upload/parted/list", {"space": page["space"], "partitionId": partition_id})
+            for upload in (uploads or {}).get("uploadList") or []:
+                lambda_call(ctx, ctx.storage_lambda, "POST", "/data/upload/parted/abort", {"space": page["space"], "partitionId": partition_id, "uploadId": upload["uploadId"]})
+                print(f"  gave up the upload in parts {upload['uploadId']}")
+            if upload_why and "-3" not in upload_why:
+                print(f"  its uploads in parts were not listed: {upload_why}")
+        # much data is more than one request removes: asked again until the partition is gone
+        for round_index in range(200):
+            answer = lambda_call(ctx, ctx.storage_lambda, "POST", "/partition/delete", {"space": page["space"], "partitionId": partition_id, "isPurged": True})
+            if not answer.get("partition"):
+                print(f"  purged the partition {partition_id}" + (f" (in {round_index + 1} requests)" if round_index else ""))
+                break
+        else:
+            raise DriveWriteError(f"the partition {partition_id} is still being purged after 200 requests: run the command again")
+
+
 def main():
     parser = argparse.ArgumentParser(description="write into the drive of an account, as the owner of the deployment")
-    parser.add_argument("command", choices=["legacy", "upload", "share"])
+    parser.add_argument("command", choices=["legacy", "upload", "share", "clear"])
+    parser.add_argument("--yes", action="store_true", help="clear: do not ask for the word (a script asks)")
     parser.add_argument("--username", required=True)
     parser.add_argument("--page", help="a doc page folder (default: the doc page of the deployment, made for the run)")
-    parser.add_argument("--dir", help="upload: the folder made by script-page/upload-prepare.mjs")
+    parser.add_argument("--dir", help="upload: the folder made by script-page/upload-prepare.mjs of the package")
     parser.add_argument("--group", default="", help="upload: the group to put it in; share: the group to publish")
     parser.add_argument("--title", default="", help="share: the title of the page")
     args = parser.parse_args()
@@ -545,6 +609,12 @@ def main():
                 page = page_read(dir_page)
         ctx = Context(args.username)
         print(f"the drive {page['name']} ({page['ownerRef']}), partition {page['partition']} of the space {page['space']}, as {args.username} ({' '.join(ctx.group_list)})")
+        if args.command == "clear":
+            # never the drive of the deployment by default: the page whose drive is cleared is named
+            if not args.page:
+                raise DriveWriteError("clear needs --page DIR: the doc page whose drive is cleared (script-page/transfer-page.mjs of the package makes the one of the product Transfer)")
+            clear_run(ctx, page, args.yes)
+            return
         drive = Drive(ctx, page)
         if args.command == "legacy":
             legacy_run(ctx, drive)

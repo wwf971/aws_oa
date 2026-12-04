@@ -33,11 +33,7 @@ import time
 
 from aws_utils import TestFail, check, distribution_managed_get, step
 
-from share_cloudfront import (
-    CACHE_POLICY_CACHING_OPTIMIZED,
-    RESPONSE_HEADERS_POLICY_SECURITY_HEADERS,
-    distribution_config_build,
-)
+from aws_utils import CACHE_POLICY_CACHING_OPTIMIZED, RESPONSE_HEADERS_POLICY_SECURITY_HEADERS, distribution_config_build
 from share_service import ROUTE_DICT, SHARE_KEY_LIST
 
 # the limits of the stack under test: small, so reaching them is cheap

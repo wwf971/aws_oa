@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { argMapRead, reactDocDirGet } from '../_doc_page_asset/script-page/page-script-util.mjs';
+import { argMapRead, reactDocDirGet } from './page-script-util.mjs';
 
 export function portalPageServe({ dirScript, portDefault }) {
 	const argMap = argMapRead(process.argv.slice(2));

@@ -5,16 +5,15 @@
 # error of aws reaches the service as CloudFrontError with the code aws gave.
 #
 # distribution_config_build() is the one form of a distribution of this
-# sub-project: the lambda makes the one of a share with it, ensure_architect.py
-# the one of the site. what it is: ../asset_service_impl.md#the-life-of-a-distribution.
+# sub-project, the lambda's for a share and ensure_architect.py's for the site:
+# it is aws_utils's distribution_config_util.py (zipped into the lambda at the
+# top level), named here for the service. what it is:
+# ../doc_page_asset_impl.md#the-life-of-a-distribution.
 
 from botocore.exceptions import ClientError
 
-# aws managed policies (the same ids in every account)
-CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
-RESPONSE_HEADERS_POLICY_SECURITY_HEADERS = "67f7725c-6f97-4210-82d7-5512b31e9d03"
+from distribution_config_util import distribution_config_build  # noqa: F401  re-exported for share_service.py
 
-ORIGIN_ID = "bucket"
 STATUS_DEPLOYED = "Deployed"
 
 CODE_NO_SUCH_DISTRIBUTION = "NoSuchDistribution"
@@ -28,48 +27,6 @@ class CloudFrontError(Exception):
         super().__init__(f"{code}: {message}" if message else code)
         self.code = code
         self.message = message
-
-
-def distribution_config_build(comment, caller_reference, origin_domain, origin_path, oac_id, price_class):
-    """one origin, the private bucket read through the origin access control
-    (origin_path: the folder of the bucket served, '' for its root); GET and
-    HEAD only; CachingOptimized; http redirected to https; the managed
-    SecurityHeadersPolicy (X-Content-Type-Options: nosniff and the other
-    security headers); index.html at /."""
-    return {
-        "CallerReference": caller_reference,
-        "Comment": comment,
-        "Enabled": True,
-        "DefaultRootObject": "index.html",
-        "PriceClass": price_class,
-        "HttpVersion": "http2and3",
-        "IsIPV6Enabled": True,
-        "Origins": {
-            "Quantity": 1,
-            "Items": [
-                {
-                    "Id": ORIGIN_ID,
-                    "DomainName": origin_domain,
-                    "OriginPath": origin_path,
-                    "OriginAccessControlId": oac_id,
-                    "S3OriginConfig": {"OriginAccessIdentity": ""},
-                    "CustomHeaders": {"Quantity": 0},
-                }
-            ],
-        },
-        "DefaultCacheBehavior": {
-            "TargetOriginId": ORIGIN_ID,
-            "ViewerProtocolPolicy": "redirect-to-https",
-            "AllowedMethods": {
-                "Quantity": 2,
-                "Items": ["GET", "HEAD"],
-                "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
-            },
-            "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
-            "ResponseHeadersPolicyId": RESPONSE_HEADERS_POLICY_SECURITY_HEADERS,
-            "Compress": True,
-        },
-    }
 
 
 class CloudFront:

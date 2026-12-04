@@ -24,14 +24,13 @@
 # names (of names_build of the sub-project): bucket_site, site_oac,
 # site_distribution. a new distribution takes a few minutes to be deployed by
 # cloudfront; its domain is printed and saved to config_gen.yaml (site) at
-# once. the distribution config is the one the asset service serves its site
-# with (/_doc_page_asset/backend/share_cloudfront.py), used as it is.
+# once. the distribution config is the one form of a distribution of aws_oa
+# (distribution_config_util.py), used as it is.
 #
 # an aws call denied to the deploying iam user is recorded and listed at the
 # end with the iam statements to attach (exit code 2); then run again.
 #
-# for scripts only, and not exported by the package (it reaches into
-# /_doc_page_asset for the distribution config):
+# for scripts only, and not exported by the package:
 #
 #   from aws_utils.site_util import PortalSite
 #
@@ -46,25 +45,18 @@ import mimetypes
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-DIR_UTIL = Path(__file__).resolve().parent
-_DIR_DOC_PAGE_ASSET_BACKEND = DIR_UTIL.parent / "_doc_page_asset" / "backend"
-if str(_DIR_DOC_PAGE_ASSET_BACKEND) not in sys.path:
-    sys.path.append(str(_DIR_DOC_PAGE_ASSET_BACKEND))
-
-from share_cloudfront import distribution_config_build  # noqa: E402  /_doc_page_asset/backend/share_cloudfront.py
-
-from aws_utils import (  # noqa: E402
+from aws_utils import (
     aws_client_make,
     bucket_delete,
     bucket_ensure,
     bucket_policy_ensure,
     delete_confirm,
     denied_report,
+    distribution_config_build,
     distribution_ensure,
     distribution_find,
     distribution_list_delete,

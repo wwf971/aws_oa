@@ -103,10 +103,8 @@ from aws_utils.service_architect_util import (
     statement_worker_start,
     worker_ensure,
 )
+from aws_utils import distribution_config_build
 from aws_utils.site_util import site_bucket_policy_build
-
-sys.path.append(str(DIR_SELF.parent / "_doc_page_asset" / "backend"))
-from share_cloudfront import distribution_config_build  # noqa: E402  /_doc_page_asset/backend/share_cloudfront.py
 
 GROUP_DESCRIPTION = "A role the deployment service of the remote backend of react-doc serves (its access rules say with or without MFA)"
 # what the contract answers to anybody (remote-deploy-contract.md#what-a-target-answers)

@@ -179,3 +179,92 @@ class MemoryCloudFront:
         """someone changed the distribution outside the service: its etag moves."""
         with self.lock:
             self.distribution_by_id[distribution_id]["etagCount"] += 1
+
+
+# ------------------------------------------------------------ the public links
+#
+# the stand-ins of what link_service.LinkService is handed: the link table
+# (backend/link_db.LinkDb), the scheduler (backend/link_scheduler.Scheduler)
+# and the peer door of the storage service (backend/link_peer.StoragePeer).
+
+
+class MemoryLinkDb:
+    """the link table in memory: rows by (pk, sk), the index user read from
+    the rows that have both of its keys."""
+
+    def __init__(self):
+        self.row_by_key = {}
+        self.lock = threading.Lock()
+
+    def get(self, pk, sk):
+        with self.lock:
+            return copy.deepcopy(self.row_by_key.get((pk, sk)))
+
+    def put(self, row, cond=None):
+        from link_db import LinkDbConflict
+
+        key = (row["pk"], row["sk"])
+        with self.lock:
+            existing = self.row_by_key.get(key)
+            if cond is not None:
+                if cond[0] == "absent":
+                    is_ok = existing is None
+                elif cond[0] == "eq":
+                    is_ok = existing is not None and existing.get(cond[1]) == cond[2]
+                else:
+                    raise ValueError(f"unknown condition: {cond[0]}")
+                if not is_ok:
+                    raise LinkDbConflict()
+            self.row_by_key[key] = copy.deepcopy(row)
+
+    def delete(self, pk, sk):
+        with self.lock:
+            self.row_by_key.pop((pk, sk), None)
+
+    def query(self, pk, sk_prefix=""):
+        with self.lock:
+            return [copy.deepcopy(self.row_by_key[key]) for key in sorted(self.row_by_key) if key[0] == pk and key[1].startswith(sk_prefix)]
+
+    def user_key_list(self, user_id):
+        with self.lock:
+            row_list = [row for row in self.row_by_key.values() if row.get("userId") == user_id and "timeCreatedMs" in row]
+            row_list.sort(key=lambda row: row["timeCreatedMs"], reverse=True)
+            return [(row["pk"], row["sk"]) for row in row_list]
+
+
+class MemoryScheduler:
+    """the schedules of the links in memory: { link id: time_expire_ms }.
+    fire(link_id) answers the event the scheduler would hand the function
+    at that time, and deletes the schedule, as the scheduler does after it ran."""
+
+    def __init__(self):
+        self.time_by_link_id = {}
+        self.call_list = []
+
+    def set(self, link_id, time_expire_ms):
+        self.call_list.append(("set", link_id, time_expire_ms))
+        self.time_by_link_id[link_id] = time_expire_ms
+
+    def delete(self, link_id):
+        self.call_list.append(("delete", link_id))
+        self.time_by_link_id.pop(link_id, None)
+
+    def fire(self, link_id):
+        return {"kind": "linkExpire", "linkId": link_id, "timeExpireMs": self.time_by_link_id.pop(link_id)}
+
+
+class MemoryStoragePeer:
+    """the peer door of a storage service in memory (the real StorageService
+    of /_doc_page_storage on its own in-memory table and bucket): a request
+    and its answer pass through json, as through an invocation."""
+
+    def __init__(self, storage_service):
+        self.storage_service = storage_service
+        self.call_list = []
+
+    def call(self, user_id, method, path, args=None, time_zone=None, client_instance_id=""):
+        self.call_list.append((method, path))
+        _status, answer = self.storage_service.request_peer(
+            user_id, method, path, json.loads(json.dumps(args or {})), time_zone, client_instance_id,
+        )
+        return json.loads(json.dumps(answer))

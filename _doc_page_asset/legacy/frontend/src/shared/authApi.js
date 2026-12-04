@@ -1,5 +1,5 @@
 // oauth2 authorization code + pkce against the cognito hosted endpoints.
-// see asset_service_impl.md#login-flow-oauth2-authorization-code--pkce
+// see doc_page_asset_impl.md#login-flow-oauth2-authorization-code--pkce
 
 const PKCE_VERIFIER_KEY = 'asset-service-pkce-verifier'
 const PKCE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'

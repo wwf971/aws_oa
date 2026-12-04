@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from '../../_doc_page_asset/script-page/page-script-util.mjs';
+import { argMapRead, pageApiOpen, reactDocDirGet, reactDocLoad } from '../../script-page/page-script-util.mjs';
 
 const DIR_SUB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIR_AWS_OA = path.resolve(DIR_SUB, '..');

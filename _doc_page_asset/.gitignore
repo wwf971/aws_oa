@@ -1,6 +1,0 @@
-# the example drive of the package is kept whole: its blobs too (the repository ignores *.zip)
-!.doc-page/**/*.zip
-# the partition of a drive kept out of git (type.yaml: isGitIgnored)
-.doc-page/object-frontend/**/item/playground/
-# what a script of script-page/ writes for the time it runs
-config.page-script.yaml

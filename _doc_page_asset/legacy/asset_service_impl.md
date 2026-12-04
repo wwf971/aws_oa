@@ -251,7 +251,7 @@ main page layout (same shape as `file-access-smb`):
 ## Ensure Scripts (IaC entry points)
 
 ```text
-_1_asset_service/
+_doc_page_asset/
   config_gen.py         shared module: layered config load, config_gen.yaml
                         load/save, boto3 clients, resource name building
   ensure_architect.py   ensure buckets -> asset-node table -> lambda role
@@ -271,10 +271,10 @@ deploy order for a fresh account:
 
 ```text
 1. _0_auth_cognito: ensure_cognito.py -> ensure_user_table.py
-2. _1_asset_service: ensure_architect.py
+2. _doc_page_asset: ensure_architect.py
 3. add https://{cloudfront-domain}/ to callback_urls/logout_urls in
    _0_auth_cognito/config.0.yaml, rerun ensure_cognito.py
-4. _1_asset_service: ensure_frontend.py
+4. _doc_page_asset: ensure_frontend.py
 5. after _1a_asset_timeline/ensure_architect.py, re-run this
    ensure_architect.py so the lambda is wired to the timeline-asset table
 ```

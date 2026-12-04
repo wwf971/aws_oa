@@ -19,9 +19,17 @@ import aws_utils
 from aws_utils import aws_client_make  # noqa: F401  re-exported for scripts
 
 PATH_COGNITO_CONFIG_GEN = DIR_SELF.parent / "_0_auth_cognito" / "config_gen.yaml"
+PATH_STORAGE_CONFIG_GEN = DIR_SELF.parent / "_doc_page_storage" / "config_gen.yaml"
 
 # the top key of config_gen.yaml this sub-project writes
 CONFIG_GEN_KEY = "share"
+# the top key holding the ids of the objects of the link page (the page every public link
+# opens: doc/link-contract.md), made once and kept: link_page_ids_ensure()
+CONFIG_GEN_KEY_LINK_PAGE = "link_page"
+# the storage service's own top key in its config_gen.yaml
+STORAGE_GEN_KEY = "doc_page_storage"
+# the partition of the drive of the link page, as the visitor door names it
+LINK_PAGE_PARTITION = "cloud"
 
 
 def config_load():
@@ -64,6 +72,64 @@ def cognito_gen_load():
     return cognito_gen
 
 
+def storage_gen_load():
+    """generated config of _doc_page_storage: the function behind its peer
+    door, which the visitor door of the public links asks as the owner of a
+    link (/_doc_page_storage/doc_page_storage_impl.md#the-peer-door)."""
+    storage_gen = {}
+    if PATH_STORAGE_CONFIG_GEN.exists():
+        with open(PATH_STORAGE_CONFIG_GEN) as f:
+            storage_gen = (yaml.safe_load(f) or {}).get(STORAGE_GEN_KEY) or {}
+    if not storage_gen.get("lambda_function") or not storage_gen.get("lambda_arn"):
+        raise SystemExit(
+            f"the function of the storage service is not in {PATH_STORAGE_CONFIG_GEN}: "
+            "run ensure_architect.py of _doc_page_storage first"
+        )
+    return storage_gen
+
+
+def link_page_ids_ensure():
+    """the ids of the two objects of the link page (its auth provider and its
+    drive): made once, kept in config_gen.yaml under link_page, and the same
+    in every later run. the visitor door answers the partition of a link
+    under the reference of that drive (service config linkPage.ownerRef), and
+    script-page/link-page.mjs makes the page with these ids, so the two agree.
+    -> { account_object_id, drive_object_id }"""
+    from aws_utils import id_ms48_generate
+
+    config_gen = config_gen_load()
+    link_page = dict(config_gen.get(CONFIG_GEN_KEY_LINK_PAGE) or {})
+    is_changed = False
+    for name in ("account_object_id", "drive_object_id"):
+        if not link_page.get(name):
+            link_page[name] = id_ms48_generate(lambda value: value in link_page.values())
+            is_changed = True
+    if is_changed:
+        config_gen[CONFIG_GEN_KEY_LINK_PAGE] = link_page
+        config_gen_save(config_gen)
+        print(f"link page: the ids of its objects made and saved to config_gen.yaml under {CONFIG_GEN_KEY_LINK_PAGE}")
+    return link_page
+
+
+def link_deploy_gen_load():
+    """what the deployment of the public links is made of, as ensure_architect.py
+    saved it (the value of its link_deploy_build): for a script reading the
+    deployment back. None when the deployment has no links yet."""
+    config_gen = config_gen_load()
+    share_gen = config_gen.get(CONFIG_GEN_KEY) or {}
+    link_page = config_gen.get(CONFIG_GEN_KEY_LINK_PAGE) or {}
+    if not share_gen.get("table_link") or not share_gen.get("scheduler_role_arn") or not link_page.get("drive_object_id"):
+        return None
+    return {
+        "storage_function": share_gen["storage_function"],
+        "scheduler_role_arn": share_gen["scheduler_role_arn"],
+        "function_arn": share_gen["lambda_arn"],
+        "page_url": share_gen.get("link_url") or "",
+        "page_owner_ref": f"frontend:{link_page['drive_object_id']}",
+        "is_scheduled": bool(share_gen.get("is_link_scheduled")),
+    }
+
+
 def client_id_list_get(cognito_gen):
     """every app client of the user pool: a token of any of them is accepted
     (the audience list of the jwt authorizer, clientIdList of GET /status).
@@ -87,6 +153,14 @@ def names_build(config):
         "lambda_role": f"{prefix}--api-role",
         "lambda_function": f"{prefix}--api",
         "http_api": f"{prefix}--api",
+        # the public links (doc/link-contract.md#on-aws): their table, the group and the
+        # role of their schedules (a schedule: {prefix}--link-{linkId}), the distribution
+        # of the link page (found by its comment)
+        "table_link": f"{prefix}--link",
+        "scheduler_group": f"{prefix}--link-expire",
+        "scheduler_role": f"{prefix}--scheduler-role",
+        "schedule_prefix": f"{prefix}--link-",
+        "link_comment": f"{prefix}--link",
     }
 
 
@@ -100,16 +174,63 @@ def react_doc_dir_get(config):
     return (DIR_SELF / config["share"]["frontend"]["react_doc_dir"]).resolve()
 
 
-def service_config_build(config, cognito_gen, names, oac_id):
+def package_dir_get(config):
+    """the package file-transfer (@react-doc-apps/file-transfer): the share page,
+    the scripts making the pages of the deployment, the ciphers. the package
+    names no backend: this sub-project finds it, by the config."""
+    dir_package = (DIR_SELF / config["share"]["frontend"]["package_dir"]).resolve()
+    if not (dir_package / "doc-package.yaml").is_file():
+        raise SystemExit(f"no package at {dir_package} (config share.frontend.package_dir)")
+    return dir_package
+
+
+def link_config_build(config, names, link_deploy):
+    """the part of the service config the public links read (link_service.py).
+    link_deploy: what the deployment of the links is made of, known once its
+    resources are: { storage_function, scheduler_role_arn, function_arn,
+    page_url, page_owner_ref, is_scheduled }. is_scheduled false: the
+    schedule group is not made (yet), and the function is told of no
+    scheduler: a link expires by the clock alone."""
+    link = config["share"]["link"]
+    scheduler = {
+        "scheduler": {
+            "group": names["scheduler_group"],
+            "namePrefix": names["schedule_prefix"],
+            "roleArn": link_deploy["scheduler_role_arn"],
+            "targetArn": link_deploy["function_arn"],
+        },
+    } if link_deploy.get("is_scheduled", True) else {}
+    return dict(scheduler, **{
+        "link": {
+            "groupAccessList": [str(group) for group in link["cognito"]["group_access_list"] or []],
+            "countMax": int(link["limit"]["link_count_max"]),
+            "durationSecMin": int(link["duration_sec_min"]),
+            "durationSecMax": int(link["duration_sec_max"]),
+            "madeTtlSec": int(link["made_ttl_sec"]),
+            "uploadTtlSec": int(link["upload_ttl_sec"]),
+        },
+        "linkPage": {
+            "ownerRef": link_deploy["page_owner_ref"],
+            "partition": LINK_PAGE_PARTITION,
+            "url": link_deploy["page_url"] or "",
+        },
+        "tableLink": names["table_link"],
+        "storage": {"functionName": link_deploy["storage_function"]},
+    })
+
+
+def service_config_build(config, cognito_gen, names, oac_id, link_deploy=None):
     """what the lambda needs to know of the deployment, as one json value
     (env SERVICE_CONFIG): the limits GET /status answers, the user pool it
     trusts, the group it asks for, the expiry of a signed url, and the form of
     the distribution of a share (the bucket as its origin, the origin access
-    control, the price class, the prefix its comment starts with). keys are
-    in the camelCase of the contract."""
+    control, the price class, the prefix its comment starts with). with
+    link_deploy, what the public links need (link_config_build); without it
+    the deployment has none, and their routes answer -3. keys are in the
+    camelCase of the contract."""
     share = config["share"]
     limit = share["limit"]
-    return {
+    return dict(link_config_build(config, names, link_deploy) if link_deploy else {}, **{
         "groupAccess": share["cognito"]["group_access"] or "",
         "auth": {
             "kind": "cognito",
@@ -130,4 +251,4 @@ def service_config_build(config, cognito_gen, names, oac_id):
             "oacId": oac_id,
             "priceClass": share["cloudfront"]["price_class"],
         },
-    }
+    })

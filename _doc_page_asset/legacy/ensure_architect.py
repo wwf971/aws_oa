@@ -5,7 +5,7 @@
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # generated ids are saved to config_gen.yaml. run order and iam permissions:
-# see asset_service_impl.md
+# see doc_page_asset_impl.md
 #
 # generic ensure/delete logic lives in /aws_utils/ (see
 # /doc/aws_oa_impl.md#shared-utilities-aws_utils); this script only holds

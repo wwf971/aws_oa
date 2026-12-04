@@ -1,29 +1,38 @@
-# ensure all aws resource instances of the asset service (the share service
-# and the site), in dependency order:
-#   share bucket (cors, lifecycle, tag, policy) -> site bucket (tag)
-#   -> origin access control -> lambda role -> lambda function
-#   -> http api (cors, jwt authorizer, routes, throttle)
+# ensure all aws resource instances of the doc page asset service (the share service
+# with the public links, and the site), in dependency order:
+#   share bucket (cors, lifecycle, tag) -> site bucket (tag)
+#   -> origin access control
+#   -> the public links: link table (index, time to live), the distribution of
+#      the link page, schedule group, scheduler role
+#   -> share bucket policy (cloudfront reads share/, the link distribution link-page/)
+#   -> lambda role -> lambda function (with PyYAML packed)
+#   -> http api (cors, jwt authorizer, routes, the visitor door without it, throttle)
 #   -> site distribution -> site bucket policy (that distribution only)
 #
 # 'ensure' means: create if missing, update if config differs, never recreate.
 # what was made is saved to config_gen.yaml under share: (the api endpoint,
 # the names, the site domain). the design of every resource is in
-# asset_service_impl.md. the distribution of each share is made at run time
+# doc_page_asset_impl.md. the distribution of each share is made at run time
 # by the lambda, not here; --delete all removes those that are left too.
 #
 # generic ensure/delete logic lives in /aws_utils/ (see
 # /doc/aws_oa_impl.md#shared-utilities-aws_utils); this script only holds
 # what is specific to this service: the bucket rules and policies, the role
 # policy, the lambda env, the routes. the form of a distribution is
-# backend/share_cloudfront.py, the same one the lambda makes a share with.
+# distribution_config_build of /aws_utils/ (distribution_config_util.py), the
+# same one the lambda makes a share with.
 #
 # the user pool, its app clients and the user table come from
 # ../_0_auth_cognito/config_gen.yaml (run its ensure scripts first). EVERY
 # app client listed there is accepted by the api, so after an app client is
 # added there, run this script again.
 #
-# nothing here reads or touches the storage service (_5_doc_storage) or the
-# old web drive of this sub-project (legacy/, another prefix).
+# the public links read and write a canvas at the storage service
+# (_doc_page_storage) through its peer door: the function of that service is
+# read from ../_doc_page_storage/config_gen.yaml (run its ensure script
+# first), and the role of this function is allowed to invoke it. nothing of
+# the storage service is changed here. nothing here touches the old web drive
+# of this sub-project (legacy/, another prefix).
 #
 # an aws call denied to the deploying iam user does not stop the script: it
 # is recorded, the steps that do not depend on it go on, and the list is
@@ -46,6 +55,7 @@ sys.path.insert(0, str(DIR_SELF.parent))
 sys.path.insert(0, str(DIR_SELF / "backend"))
 
 from aws_utils import (
+    PATH_DISTRIBUTION_CONFIG_UTIL,
     PATH_ID_UTIL,
     PATH_TIME_TEXT_UTIL,
     PATH_USER_IDENTITY_UTIL,
@@ -73,8 +83,15 @@ from aws_utils import (
     lambda_zip_build,
     oac_delete,
     oac_ensure,
+    schedule_group_delete,
+    schedule_group_ensure,
+    scheduler_role_ensure,
     step_try,
+    table_delete,
+    table_ensure,
+    table_ttl_ensure,
 )
+from aws_utils import dep_dir_ensure
 from config_gen import (
     CONFIG_GEN_KEY,
     aws_client_make,
@@ -83,30 +100,63 @@ from config_gen import (
     config_gen_load,
     config_gen_save,
     config_load,
+    link_page_ids_ensure,
     names_build,
     origin_domain_get,
     service_config_build,
+    storage_gen_load,
 )
-from share_cloudfront import distribution_config_build
+from aws_utils import distribution_config_build
 
 DIR_BACKEND = DIR_SELF / "backend"
+# what a script generates (git-ignored): the packages of the lambda are installed there
+DIR_GENERATED = DIR_SELF / "generated"
+# what the lambda imports beyond its runtime: the yaml of the items a link shows is read
+# (backend/link_scope.py). the same version as /requirements.txt allows on this machine
+LAMBDA_REQUIREMENT_LIST = ["PyYAML==6.0.2"]
 # the modules of /aws_utils/ the lambda imports, zipped in at the top level
-LAMBDA_MODULE_PATH_LIST = [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL, PATH_TIME_TEXT_UTIL]
+LAMBDA_MODULE_PATH_LIST = [PATH_ID_UTIL, PATH_USER_IDENTITY_UTIL, PATH_TIME_TEXT_UTIL, PATH_DISTRIBUTION_CONFIG_UTIL]
 
 # the one route answered without a token, and the routes of everything else.
 # the methods are named one by one (no ANY), so an OPTIONS request matches no
 # route and is answered by the cors configuration of the api
 ROUTE_KEY_STATUS = "GET /status"
 ROUTE_KEY_LIST = ["GET /{proxy+}", "POST /{proxy+}"]
+# the visitor door of the public links (doc/link-contract.md#the-visitor-door): no
+# authorizer, the token of a link is read by the service itself
+ROUTE_KEY_VISIT_LIST = ["GET /v/{proxy+}", "POST /v/{proxy+}"]
 
 # the cors of the share contract: any origin, GET / POST / OPTIONS, the
-# headers authorization and content-type, no credentials (no cookie)
+# headers authorization and content-type, and the one naming the client
+# instance of a page (the visitor door hands it on to the storage service),
+# no credentials (no cookie)
 CORS_CONFIG_API = {
     "AllowOrigins": ["*"],
     "AllowMethods": ["GET", "POST", "OPTIONS"],
-    "AllowHeaders": ["authorization", "content-type"],
+    "AllowHeaders": ["authorization", "content-type", "x-client-instance-id"],
     "MaxAge": 3600,
 }
+
+# the table of the public links (doc/link-contract.md#on-aws): pk + sk, and the
+# links of an account by the time they were made (keys only: the rows are read
+# from the table)
+LINK_TABLE_ATTRIBUTE_LIST = [
+    {"AttributeName": "pk", "AttributeType": "S"},
+    {"AttributeName": "sk", "AttributeType": "S"},
+    {"AttributeName": "userId", "AttributeType": "S"},
+    {"AttributeName": "timeCreatedMs", "AttributeType": "N"},
+]
+LINK_TABLE_KEY_SCHEMA = [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}]
+LINK_TABLE_GSI_LIST = [
+    {
+        "IndexName": "user",
+        "KeySchema": [{"AttributeName": "userId", "KeyType": "HASH"}, {"AttributeName": "timeCreatedMs", "KeyType": "RANGE"}],
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+    }
+]
+LINK_TABLE_TTL_ATTRIBUTE = "ttl"
+# where the link page lies in the share bucket: the origin path of its distribution
+LINK_PAGE_PREFIX = "link-page"
 
 # the bucket of the shares: the page PUTs the files by signed urls from any
 # origin (and may read one back)
@@ -132,7 +182,7 @@ ROLE_ASSUME_WAIT_SEC = 600
 
 
 def args_parse():
-    parser = argparse.ArgumentParser(description="ensure or delete the asset service architecture (share service, site)")
+    parser = argparse.ArgumentParser(description="ensure or delete the doc page asset service architecture (share service, site)")
     parser.add_argument("--delete", choices=["all"], help="delete all maintained AWS resources")
     parser.add_argument(
         "--assume-prefix",
@@ -148,7 +198,7 @@ def args_parse():
 
 
 def share_bucket_ensure(s3, bucket_name, region, name_prefix):
-    """the private bucket of the shares (asset_service_impl.md#the-bucket):
+    """the private bucket of the shares (doc_page_asset_impl.md#the-bucket):
     what a browser needs to PUT through signed urls (cors), the rule that
     removes unfinished multipart uploads (lifecycle), the tag of the prefix."""
     bucket_ensure(s3, bucket_name, region)
@@ -176,26 +226,34 @@ def bucket_tag_ensure(s3, bucket_name, name_prefix):
     )
 
 
-def share_bucket_policy_build(bucket_name, account_id):
-    """cloudfront reads share/ only, for a distribution of this account: the
+def share_bucket_policy_build(bucket_name, account_id, link_distribution_arn=None):
+    """cloudfront reads share/ for a distribution of this account: the
     distribution of a share is made at run time, so its arn is not known
-    here. record/ and template/ are never read by cloudfront."""
-    return {
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "CloudFrontReadShare",
-                "Effect": "Allow",
-                "Principal": {"Service": "cloudfront.amazonaws.com"},
-                "Action": "s3:GetObject",
-                "Resource": f"arn:aws:s3:::{bucket_name}/share/*",
-                "Condition": {
-                    "StringEquals": {"AWS:SourceAccount": account_id},
-                    "ArnLike": {"AWS:SourceArn": f"arn:aws:cloudfront::{account_id}:distribution/*"},
-                },
-            }
-        ],
-    }
+    here. the link page (link-page/) is read by its own distribution only,
+    once that one is made. record/ and template/ are never read by cloudfront."""
+    statement_list = [
+        {
+            "Sid": "CloudFrontReadShare",
+            "Effect": "Allow",
+            "Principal": {"Service": "cloudfront.amazonaws.com"},
+            "Action": "s3:GetObject",
+            "Resource": f"arn:aws:s3:::{bucket_name}/share/*",
+            "Condition": {
+                "StringEquals": {"AWS:SourceAccount": account_id},
+                "ArnLike": {"AWS:SourceArn": f"arn:aws:cloudfront::{account_id}:distribution/*"},
+            },
+        }
+    ]
+    if link_distribution_arn:
+        statement_list.append({
+            "Sid": "CloudFrontReadLinkPage",
+            "Effect": "Allow",
+            "Principal": {"Service": "cloudfront.amazonaws.com"},
+            "Action": "s3:GetObject",
+            "Resource": f"arn:aws:s3:::{bucket_name}/{LINK_PAGE_PREFIX}/*",
+            "Condition": {"StringEquals": {"AWS:SourceArn": link_distribution_arn}},
+        })
+    return {"Version": "2012-10-17", "Statement": statement_list}
 
 
 def site_bucket_policy_build(bucket_name, distribution_arn):
@@ -218,17 +276,64 @@ def site_bucket_policy_build(bucket_name, distribution_arn):
 # ---------------------------------------------------------------- role/lambda
 
 
-def role_policy_build(names, region, account_id):
+def function_arn_get(names, region, account_id):
+    """the arn the api function has, known before the function is made (the
+    scheduler role and the config of the function itself name it)."""
+    return f"arn:aws:lambda:{region}:{account_id}:function:{names['lambda_function']}"
+
+
+def scheduler_role_arn_get(names, account_id):
+    return f"arn:aws:iam::{account_id}:role/{names['scheduler_role']}"
+
+
+def role_policy_link_statement_list(names, region, account_id, storage_function_arn):
+    """what the public links add to the role of the function
+    (doc_page_asset_impl.md#the-lambda-role): the rows of the link table; a
+    route of the storage service asked at its peer door (its function
+    invoked); the schedules of the group, and the role they run with handed
+    to the scheduler, to nobody else."""
+    arn_table_link = f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_link']}"
+    return [
+        {
+            "Sid": "LinkTable",
+            "Effect": "Allow",
+            "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Query"],
+            "Resource": [arn_table_link, f"{arn_table_link}/index/*"],
+        },
+        {
+            "Sid": "StoragePeerDoor",
+            "Effect": "Allow",
+            "Action": ["lambda:InvokeFunction"],
+            "Resource": storage_function_arn,
+        },
+        {
+            "Sid": "LinkSchedules",
+            "Effect": "Allow",
+            "Action": ["scheduler:CreateSchedule", "scheduler:UpdateSchedule", "scheduler:DeleteSchedule", "scheduler:GetSchedule"],
+            "Resource": f"arn:aws:scheduler:{region}:{account_id}:schedule/{names['scheduler_group']}/*",
+        },
+        {
+            "Sid": "SchedulerRolePass",
+            "Effect": "Allow",
+            "Action": ["iam:PassRole"],
+            "Resource": scheduler_role_arn_get(names, account_id),
+            "Condition": {"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}},
+        },
+    ]
+
+
+def role_policy_build(names, region, account_id, storage_function_arn=None):
     """policy of the lambda execution role: cloudwatch logs; the user table
     of _0_auth_cognito, to find the user of a token and to add a person it
     does not know yet; the objects of the share bucket; the distributions
     of the account (one per share, made at run time: their ids are not known
-    here)."""
+    here); with storage_function_arn, what the public links need
+    (role_policy_link_statement_list)."""
     arn_table_user = f"arn:aws:dynamodb:{region}:{account_id}:table/{names['table_user']}"
     arn_bucket = f"arn:aws:s3:::{names['bucket_share']}"
     return {
         "Version": "2012-10-17",
-        "Statement": [
+        "Statement": (role_policy_link_statement_list(names, region, account_id, storage_function_arn) if storage_function_arn else []) + [
             {
                 "Sid": "Logs",
                 "Effect": "Allow",
@@ -271,8 +376,8 @@ def role_policy_build(names, region, account_id):
     }
 
 
-def api_role_ensure(iam, names, region, account_id):
-    return lambda_role_ensure(iam, names["lambda_role"], role_policy_build(names, region, account_id))
+def api_role_ensure(iam, names, region, account_id, storage_function_arn=None):
+    return lambda_role_ensure(iam, names["lambda_role"], role_policy_build(names, region, account_id, storage_function_arn))
 
 
 def lambda_env_build(names, service_config):
@@ -283,8 +388,12 @@ def lambda_env_build(names, service_config):
     }
 
 
-def lambda_zip_get():
-    return lambda_zip_build(DIR_BACKEND, LAMBDA_MODULE_PATH_LIST)
+def lambda_zip_get(runtime):
+    """the code of the function with the modules of /aws_utils/ it imports
+    and the packages it needs beyond its runtime (PyYAML), installed for the
+    platform of lambda into generated/lambda-dep (aws_utils dep_dir_ensure)."""
+    dir_dep = dep_dir_ensure(DIR_GENERATED, LAMBDA_REQUIREMENT_LIST, runtime)
+    return lambda_zip_build(DIR_BACKEND, LAMBDA_MODULE_PATH_LIST, dir_list_extra=[dir_dep])
 
 
 def api_lambda_ensure(lambda_client, names, config, role_arn, service_config, assume_wait_sec=ROLE_ASSUME_WAIT_SEC):
@@ -297,7 +406,7 @@ def api_lambda_ensure(lambda_client, names, config, role_arn, service_config, as
         config["share"]["lambda"],
         role_arn,
         lambda_env_build(names, service_config),
-        lambda_zip_get(),
+        lambda_zip_get(config["share"]["lambda"]["runtime"]),
         assume_wait_sec=assume_wait_sec,
     )
 
@@ -313,6 +422,8 @@ def http_api_routes_ensure(apigw, api_id, lambda_arn, issuer, client_id_list):
     api_route_ensure(apigw, api_id, ROUTE_KEY_STATUS, integration_id, None)
     for route_key in ROUTE_KEY_LIST:
         api_route_ensure(apigw, api_id, route_key, integration_id, authorizer_id)
+    for route_key in ROUTE_KEY_VISIT_LIST:
+        api_route_ensure(apigw, api_id, route_key, integration_id, None)
     api_stage_ensure(apigw, api_id)
 
 
@@ -320,8 +431,8 @@ def http_api_routes_ensure(apigw, api_id, lambda_arn, issuer, client_id_list):
 
 
 def site_distribution_config_build(names, config, oac_id):
-    """the site distribution in the form of backend/share_cloudfront.py: the
-    root of the site bucket."""
+    """the site distribution in the one form of a distribution
+    (distribution_config_build of aws_utils): the root of the site bucket."""
     region = config["aws"]["region_name"]
     price_class = config["share"]["cloudfront"]["price_class"]
 
@@ -340,15 +451,54 @@ def site_distribution_ensure(cloudfront, names, config, oac_id):
     )
 
 
+# ---------------------------------------------------------------------- links
+
+
+def link_deploy_build(names, region, account_id, storage_gen, link_page, link_domain, is_scheduled):
+    """what the deployment of the public links is made of, for the config of
+    the function (config_gen.link_config_build): the function of the storage
+    service, the role and the target of the schedules, the link page, and
+    whether the schedule group is there (without it nothing is scheduled)."""
+    return {
+        "is_scheduled": bool(is_scheduled),
+        "storage_function": storage_gen["lambda_function"],
+        "scheduler_role_arn": scheduler_role_arn_get(names, account_id),
+        "function_arn": function_arn_get(names, region, account_id),
+        "page_url": f"https://{link_domain}/" if link_domain else "",
+        "page_owner_ref": f"frontend:{link_page['drive_object_id']}",
+    }
+
+
+def link_table_ensure(dynamodb, table_name):
+    table_ensure(dynamodb, table_name, LINK_TABLE_ATTRIBUTE_LIST, LINK_TABLE_KEY_SCHEMA, LINK_TABLE_GSI_LIST)
+    table_ttl_ensure(dynamodb, table_name, LINK_TABLE_TTL_ATTRIBUTE)
+
+
+def link_distribution_ensure(cloudfront, names, config, oac_id):
+    """the one distribution every public link is opened through: the link
+    page, link-page/ of the share bucket, in the one form of a distribution
+    (distribution_config_build of aws_utils)."""
+    region = config["aws"]["region_name"]
+    price_class = config["share"]["cloudfront"]["price_class"]
+
+    def config_build(caller_reference):
+        return distribution_config_build(
+            names["link_comment"], caller_reference, origin_domain_get(names["bucket_share"], region), f"/{LINK_PAGE_PREFIX}", oac_id, price_class,
+        )
+
+    return distribution_ensure(cloudfront, names["link_comment"], config_build, {"name-prefix": config["name_prefix"]})
+
+
 # --------------------------------------------------------------------- delete
 
 
 def distribution_id_list_find(cloudfront, names):
-    """the site distribution and every share distribution left, by their
-    comments ({prefix}--site, {prefix}--share-{shareId})."""
+    """the site distribution, the one of the link page and every share
+    distribution left, by their comments ({prefix}--site, {prefix}--link,
+    {prefix}--share-{shareId})."""
     found_list = distribution_list_by_comment(
         cloudfront,
-        lambda comment: comment == names["site_comment"] or comment.startswith(names["share_comment_prefix"]),
+        lambda comment: comment in (names["site_comment"], names["link_comment"]) or comment.startswith(names["share_comment_prefix"]),
     )
     return [(item["Id"], item["Comment"]) for item in found_list]
 
@@ -356,7 +506,7 @@ def distribution_id_list_find(cloudfront, names):
 def distributions_delete(cloudfront, names):
     found_list = distribution_id_list_find(cloudfront, names)
     if not found_list:
-        print(f"no distribution with the comment {names['site_comment']} or {names['share_comment_prefix']}*")
+        print(f"no distribution with the comment {names['site_comment']}, {names['link_comment']} or {names['share_comment_prefix']}*")
         return []
     for distribution_id, comment in found_list:
         print(f"  found {distribution_id}: {comment}")
@@ -366,8 +516,9 @@ def distributions_delete(cloudfront, names):
 
 def architecture_delete(config, names):
     delete_confirm(
-        f"All asset service AWS resources with prefix {config['name_prefix']!r} will be "
-        "deleted: the site, every share with its distribution, the buckets."
+        f"All doc page asset service AWS resources with prefix {config['name_prefix']!r} will be "
+        "deleted: the site, every share with its distribution, every public link "
+        "with its schedule, the link page, the buckets."
     )
     iam = aws_client_make(config, "iam")
     lambda_client = aws_client_make(config, "lambda")
@@ -375,8 +526,16 @@ def architecture_delete(config, names):
     apigw = aws_client_make(config, "apigatewayv2")
     s3 = aws_client_make(config, "s3")
     cloudfront = aws_client_make(config, "cloudfront")
+    dynamodb = aws_client_make(config, "dynamodb")
+    scheduler = aws_client_make(config, "scheduler")
 
     step_try(f"delete the http api {names['http_api']}", http_api_delete, apigw, names["http_api"])
+    step_try(
+        f"delete the schedule group {names['scheduler_group']} with the schedules of the links", schedule_group_delete, scheduler, names["scheduler_group"],
+        action_also_list=["scheduler:GetScheduleGroup", "scheduler:DeleteScheduleGroup"],
+    )
+    step_try(f"delete the role {names['scheduler_role']}", lambda_role_delete, iam, names["scheduler_role"])
+    step_try(f"delete the table {names['table_link']}", table_delete, dynamodb, names["table_link"])
     step_try(f"delete the lambda {names['lambda_function']}", lambda_delete, lambda_client, names["lambda_function"])
     step_try(
         f"delete the log group of the lambda {names['lambda_function']} (it stays, with the logs it holds)",
@@ -384,7 +543,7 @@ def architecture_delete(config, names):
     )
     step_try(f"delete the role {names['lambda_role']}", lambda_role_delete, iam, names["lambda_role"])
     is_ok, left_list = step_try(
-        "delete the distributions (the site, the shares)", distributions_delete, cloudfront, names,
+        "delete the distributions (the site, the link page, the shares)", distributions_delete, cloudfront, names,
         action_also_list=["cloudfront:GetDistributionConfig", "cloudfront:UpdateDistribution", "cloudfront:GetDistribution", "cloudfront:DeleteDistribution"],
     )
     if is_ok and not left_list:
@@ -409,6 +568,9 @@ def architecture_ensure(config, names):
     # the user table belongs to _0_auth_cognito (own name prefix), so its
     # actual name is read from that sub-project's generated config
     names["table_user"] = cognito_gen["user_table"]["table_name"]
+    # the function behind the peer door of the storage service, and the ids of the link page
+    storage_gen = storage_gen_load()
+    link_page = link_page_ids_ensure()
 
     iam = aws_client_make(config, "iam")
     lambda_client = aws_client_make(config, "lambda")
@@ -416,17 +578,14 @@ def architecture_ensure(config, names):
     s3 = aws_client_make(config, "s3")
     cloudfront = aws_client_make(config, "cloudfront")
     sts = aws_client_make(config, "sts")
+    dynamodb = aws_client_make(config, "dynamodb")
+    scheduler = aws_client_make(config, "scheduler")
     account_id = sts.get_caller_identity()["Account"]
 
     is_share_bucket_ok, _value = step_try(
         f"the share bucket {names['bucket_share']} with its cors, lifecycle and tag",
         share_bucket_ensure, s3, names["bucket_share"], region, config["name_prefix"],
     )
-    if is_share_bucket_ok:
-        step_try(
-            "the policy of the share bucket (cloudfront of this account reads share/)",
-            bucket_policy_ensure, s3, names["bucket_share"], share_bucket_policy_build(names["bucket_share"], account_id),
-        )
     is_site_bucket_ok, _value = step_try(
         f"the site bucket {names['bucket_site']}", site_bucket_ensure, s3, names["bucket_site"], region, config["name_prefix"],
     )
@@ -435,12 +594,57 @@ def architecture_ensure(config, names):
         action_also_list=["cloudfront:CreateOriginAccessControl", "cloudfront:GetOriginAccessControlConfig", "cloudfront:UpdateOriginAccessControl"],
     )
 
+    # the public links: their table, the distribution of the link page, the group of their
+    # schedules and the role the scheduler invokes the function with
+    is_link_table_ok, _value = step_try(
+        f"the link table {names['table_link']} with its index and its time to live", link_table_ensure, dynamodb, names["table_link"],
+        action_also_list=["dynamodb:DescribeTable", "dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DescribeTimeToLive", "dynamodb:UpdateTimeToLive"],
+    )
+    link_id = link_domain = link_arn = None
+    if is_oac_ok and is_share_bucket_ok:
+        is_link_distribution_ok, link_distribution = step_try(
+            f"the distribution of the link page {names['link_comment']}", link_distribution_ensure, cloudfront, names, config, oac_id,
+            action_also_list=["cloudfront:CreateDistribution", "cloudfront:TagResource", "cloudfront:GetDistributionConfig",
+                              "cloudfront:UpdateDistribution", "cloudfront:ListTagsForResource"],
+        )
+        if is_link_distribution_ok:
+            link_id, link_domain, link_arn, _status = link_distribution
+    if is_share_bucket_ok:
+        step_try(
+            "the policy of the share bucket (cloudfront of this account reads share/, the link distribution link-page/)",
+            bucket_policy_ensure, s3, names["bucket_share"], share_bucket_policy_build(names["bucket_share"], account_id, link_arn),
+        )
+    is_group_ok, _value = step_try(
+        f"the schedule group {names['scheduler_group']}", schedule_group_ensure, scheduler, names["scheduler_group"], {"name-prefix": config["name_prefix"]},
+        # not scheduler:ListSchedules (check_deploy.py): aws judges it on schedule/*/*, never on a
+        # group, so the policy printed for this resource would not allow it (doc_page_asset_impl.md
+        # AssetShareAccountLevel)
+        action_also_list=["scheduler:GetScheduleGroup", "scheduler:CreateScheduleGroup", "scheduler:TagResource", "scheduler:DeleteScheduleGroup"],
+    )
+    function_arn = function_arn_get(names, region, account_id)
+    is_scheduler_role_ok, scheduler_role_arn = step_try(
+        f"the scheduler role {names['scheduler_role']}", scheduler_role_ensure, iam, names["scheduler_role"], account_id, [function_arn],
+        action_also_list=["iam:GetRole", "iam:CreateRole", "iam:PutRolePolicy"],
+    )
+    # without its table the function is deployed without the links: their routes answer -3.
+    # without the schedule group (or the role of its schedules) the links are served and
+    # nothing is scheduled: a link expires by the clock all the same, and its history says so
+    # when the link is next written (doc/link-contract.md#expiry)
+    is_link_ok = is_link_table_ok
+    is_scheduled = is_group_ok and is_scheduler_role_ok
+    link_deploy = link_deploy_build(names, region, account_id, storage_gen, link_page, link_domain, is_scheduled) if is_link_ok else None
+    if not is_link_ok:
+        print("the public links are left out of the function until the steps denied above are done")
+    elif not is_scheduled:
+        print("the public links are deployed without their schedules until the steps denied above are done: a link expires by the clock alone")
+
     is_role_ok, role_arn = step_try(
-        f"the lambda role {names['lambda_role']}", api_role_ensure, iam, names, region, account_id
+        f"the lambda role {names['lambda_role']}", api_role_ensure, iam, names, region, account_id,
+        storage_gen["lambda_arn"] if is_link_ok else None,
     )
     lambda_arn = None
     if is_role_ok and is_oac_ok:
-        service_config = service_config_build(config, cognito_gen, names, oac_id)
+        service_config = service_config_build(config, cognito_gen, names, oac_id, link_deploy)
         _is_ok, lambda_arn = step_try(
             f"the lambda {names['lambda_function']}",
             api_lambda_ensure, lambda_client, names, config, role_arn, service_config, ROLE_ASSUME_WAIT_SEC,
@@ -495,9 +699,21 @@ def architecture_ensure(config, names):
         "table_user": names["table_user"],
         "cognito_issuer": issuer,
         "cognito_client_id_list": client_id_list,
+        # the public links (doc/link-contract.md#on-aws)
+        "table_link": names["table_link"],
+        "scheduler_group": names["scheduler_group"],
+        "scheduler_role": names["scheduler_role"],
+        "scheduler_role_arn": scheduler_role_arn,
+        "is_link_scheduled": bool(is_link_ok and is_scheduled),
+        "storage_function": storage_gen["lambda_function"],
+        "link_distribution_id": link_id,
+        "link_distribution_arn": link_arn,
+        "link_domain": link_domain,
+        "link_url": f"https://{link_domain}/" if link_domain else None,
+        "link_group_access_list": list(share["link"]["cognito"]["group_access_list"] or []),
     }
     config_gen_save(config_gen)
-    print(f"saved to config_gen.yaml under {CONFIG_GEN_KEY}: api endpoint {api_endpoint}, site {site_domain}")
+    print(f"saved to config_gen.yaml under {CONFIG_GEN_KEY}: api endpoint {api_endpoint}, site {site_domain}, link page {link_domain}")
     print(f"accepted app clients ({len(client_id_list)}): {', '.join(client_id_list)}")
 
 

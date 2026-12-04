@@ -2,7 +2,7 @@
 # api gateway jwt authorizer already verified the cognito token; this code
 # resolves user_id from the user table, checks the role (admin/guest) from
 # cognito groups, and serves the tree/asset apis.
-# see asset_service_impl.md#api for the api list and flows.
+# see doc_page_asset_impl.md#api for the api list and flows.
 # DELETE /api/node/{id} also removes contained assets from every timeline
 # that collects them, in the same dynamodb transaction as the node rows.
 

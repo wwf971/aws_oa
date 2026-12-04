@@ -1,7 +1,7 @@
 # the share service: every route of the share contract (../doc/share-contract.md),
 # over a bucket and a cloudfront it is handed (share_s3.Bucket,
 # share_cloudfront.CloudFront, or their in-memory stand-ins in the local
-# test). no boto3 here. the design is in ../asset_service_impl.md.
+# test). no boto3 here. the design is in ../doc_page_asset_impl.md.
 #
 # START READING HERE: ShareService.request(), what one request goes through.
 #
@@ -42,6 +42,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
+from link_service import link_status_build
 from share_cloudfront import CODE_NO_SUCH_DISTRIBUTION, STATUS_DEPLOYED, CloudFrontError, distribution_config_build
 from time_text_util import time_text_get, time_zone_parse
 from user_identity_util import mfa_refusal_get
@@ -116,7 +117,7 @@ class ApiError(Exception):
 
 # ------------------------------------------------------------------- the keys
 #
-# the bucket: ../asset_service_impl.md#the-bucket
+# the bucket: ../doc_page_asset_impl.md#the-bucket
 
 
 def key_record(user_id, share_id):
@@ -289,13 +290,18 @@ class ShareService:
     # ------------------------------------------------ the service, the account
 
     def status_get(self, args):
-        return {
+        answer = {
             "service": SERVICE_NAME,
             "contractVersion": CONTRACT_VERSION,
             "auth": self.config["auth"],
             "groupRequired": self.config.get("groupAccess") or "",
             "limit": self.limit,
         }
+        # the public links of a canvas (../doc/link-contract.md), where the deployment has them:
+        # who may issue one, how many, how long one may last
+        if self.config.get("link"):
+            answer["link"] = link_status_build(self.config)
+        return answer
 
     def account_get(self, ctx, args):
         record_held_list = [record for record in self.record_list(ctx.user_id) if record["state"] != STATE_REVOKED]

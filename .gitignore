@@ -3,7 +3,7 @@
 __pycache__/
 *.pyc
 node_modules/
-# what a script generates (a doc page made from a deployment: _doc_page_asset/generated/): never kept
+# what a script generates (a doc page made from a deployment, the packages of a lambda, a link to a package): never kept
 generated/
 
 dist/
