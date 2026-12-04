@@ -505,10 +505,13 @@ class StorageService:
     time_ms_get(): the clock."""
 
     def __init__(self, db, bucket, config, group_list_get, user_get, id_make, id_random_make, time_ms_get=None,
-                 notify=None):
+                 notify=None, user_by_id_get=None):
         """notify: the notification channel (notify_channel_util.NotifyChannel)
         of a deployment that has one, else None: the service then offers no
-        api set notify."""
+        api set notify. user_by_id_get(user_id): the profile of an account by
+        its user id, or None (user_identity_util.profile_get): what the peer
+        door reads; without it the door refuses every route of an account."""
+        self.user_by_id_get = user_by_id_get
         self.db = db
         self.bucket = bucket
         self.config = config
@@ -550,6 +553,75 @@ class StorageService:
         finally:
             if holder.get("ctx") is not None:
                 self.notify_publish(holder["ctx"])
+
+    def request_peer(self, user_id, method, path, args=None, time_zone=None, client_instance_id="", is_time_left=None):
+        """one request at the peer door (../doc_page_storage_impl.md#the-peer-door):
+        a route of the account user_id, asked by another service of the backend
+        working for it, never by a page. nobody is signed in here: only a role
+        allowed to invoke the function reaches this door (the platform decides
+        who may), so the group the service asks of a token and the MFA rule of
+        a session are not asked; the account must exist and be active. the
+        client instance the asking service names (the page it works for) is
+        the actor of what the request changes. -> (http status, answer), and
+        the notifications told after it, as for a request of a page."""
+        holder = {}
+        try:
+            data = self.request_peer_route(
+                str(user_id or ""), method, path, args if args is not None else {}, time_zone, client_instance_id,
+                is_time_left or (lambda: True), holder,
+            )
+            return 200, {"code": 0, "data": data}
+        except (ItemError, ApiError) as error:
+            answer = {"code": error.code, "message": str(error.message)}
+            if error.data is not None:
+                answer["data"] = error.data
+            return getattr(error, "http_status", None) or HTTP_STATUS_BY_CODE.get(error.code, HTTP_STATUS_FAILURE), answer
+        except Exception as error:  # a failure of the service itself, not of the request
+            traceback.print_exc()
+            return HTTP_STATUS_FAILURE, {"code": CODE_FAILURE, "message": f"the service failed: {type(error).__name__}"}
+        finally:
+            if holder.get("ctx") is not None:
+                self.notify_publish(holder["ctx"])
+
+    def request_peer_route(self, user_id, method, path, args, time_zone, client_instance_id, is_time_left, holder):
+        route = ROUTE_DICT.get((method, path))
+        if route is None:
+            raise ApiError(-3, f"no such route: {method} {path}")
+        handler_name, scope = route
+        if not isinstance(args, dict):
+            raise ApiError(-1, "args must be a json mapping")
+        if scope == SCOPE_PUBLIC:
+            return getattr(self, handler_name)(args)
+        if not re.match(r"^[0-9a-z]{1,64}$", user_id):
+            raise ApiError(-1, "the peer door asks as an account: name its user id")
+        if client_instance_id:
+            try:
+                client_instance_id = client_instance_id_read({CLIENT_INSTANCE_HEADER.lower(): client_instance_id})
+            except ValueError as error:
+                raise ApiError(-1, str(error))
+        user = self.user_by_id_get(user_id) if self.user_by_id_get is not None else None
+        if user is None:
+            raise ApiError(-8, "no such account", {"reason": "accountUnknown"})
+        if user.get("status") != STATUS_ACTIVE:
+            raise ApiError(-8, "the account is disabled", {"reason": "accountDisabled"})
+        zone_min = 0
+        if time_zone is not None:
+            zone_min = time_zone_parse(time_zone)
+            if zone_min is None:
+                raise ApiError(-1, f'timeZone must be like "+09": {json.dumps(time_zone)}')
+        ctx = Context(
+            user_id,
+            user.get("name") or user.get("username") or "",
+            [],
+            self.time_ms_get(),
+            zone_min,
+            is_time_left,
+            self.id_make,
+            self.id_random_make,
+            client_instance_id or "",
+        )
+        holder["ctx"] = ctx
+        return getattr(self, handler_name)(ctx, args)
 
     def request_route(self, method, path, query, body, claims, is_time_left, header_dict=None, holder=None):
         route = ROUTE_DICT.get((method, path))

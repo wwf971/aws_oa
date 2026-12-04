@@ -11,6 +11,13 @@
 #     -> service.request(...)     -> (http status, { code, message, data })
 #     -> the response: json, gzip when the caller takes it and the answer is long
 #
+# the peer door (../doc_page_storage_impl.md#the-peer-door): an event
+# { kind: "peer", userId, method, path, args, timeZone?, clientInstanceId? },
+# invoked by another service of the backend working for an account (its
+# function role may invoke this function), is a route of that account:
+# service.request_peer(...), answered as the answer itself { code, message,
+# data } (no http response around it).
+#
 # the same function is behind the websocket api of the notification channel,
 # when the deployment has one (../doc_page_storage_impl.md#notifications): an
 # event of it ($connect, $disconnect, a frame) goes to the channel
@@ -82,7 +89,7 @@ def service_get():
     from storage_db import Db
     from storage_s3 import Bucket
     from storage_service import StorageService
-    from user_identity_util import claims_group_list, user_resolve
+    from user_identity_util import claims_group_list, profile_get, user_resolve
 
     table_user = os.environ["TABLE_USER"]
     service_config = json.loads(os.environ["SERVICE_CONFIG"])
@@ -102,6 +109,7 @@ def service_get():
         id_make=id_ms48_generate,
         id_random_make=id_generate,
         notify=notify_get(service_config, dynamodb_resource_client),
+        user_by_id_get=lambda user_id: profile_get(dynamodb_client, table_user, user_id),
     )
     return _service
 
@@ -138,7 +146,12 @@ def notify_get(service_config, dynamodb_resource_client):
     return _notify
 
 
+EVENT_KIND_PEER = "peer"
+
+
 def lambda_handler(event, context):
+    if isinstance(event, dict) and event.get("kind") == EVENT_KIND_PEER:
+        return peer_answer(event, context)
     header_dict = {}
     try:
         if (event.get("requestContext") or {}).get("eventType") in WEBSOCKET_EVENT_TYPE_LIST:
@@ -152,6 +165,25 @@ def lambda_handler(event, context):
             {"code": CODE_FAILURE, "message": f"the service failed: {type(error).__name__}"},
             {},
         )
+
+
+def peer_answer(event, context):
+    """the peer door: the answer of the service itself, { code, message,
+    data }, as what the invocation returns. a failure of the service is
+    answered in the same shape."""
+    try:
+        def is_time_left():
+            return context is None or context.get_remaining_time_in_millis() > TIME_RESERVE_MS
+
+        args = event.get("args")
+        _http_status, answer = service_get().request_peer(
+            str(event.get("userId") or ""), str(event.get("method") or "GET").upper(), str(event.get("path") or "/"),
+            args if args is not None else {}, event.get("timeZone"), str(event.get("clientInstanceId") or ""), is_time_left,
+        )
+        return answer
+    except Exception as error:  # a failure of the service itself, not of the request
+        traceback.print_exc()
+        return {"code": CODE_FAILURE, "message": f"the service failed: {type(error).__name__}"}
 
 
 def websocket_answer(event):

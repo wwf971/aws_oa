@@ -43,7 +43,8 @@ The code is split so that the rules of an item need no AWS:
 
 ```text
 backend/lambda_function.py    the door: event of api gateway -> request -> http response; an event of the
-                              websocket api -> the notification channel
+                              websocket api -> the notification channel; an event { kind: peer } -> the
+                              peer door (#the-peer-door)
 backend/storage_service.py    every route; the transactions; reads and writes through two small interfaces
 backend/item_logic.py         the rules of ONE item, pure (no boto3, no clock): the port of the local asset store
 backend/storage_db.py         the table: get, query, transact (thin)
@@ -86,6 +87,28 @@ a request arrives at api gateway
 Since everything a space holds is keyed by its id, a space id must never be given twice. Ids are ms_48 ids, and two made in the same millisecond can be the same (1 in 65536), so the id of a new space is **claimed** in the transaction that makes the space (the `owner` row below); a taken id is drawn again. Partition and item ids are written on the condition that they are free, for the same reason. Uploads and blobs get a random id of 16 characters instead.
 
 All app clients listed in `_0_auth_cognito/config_gen.yaml` are accepted (the audience list of the authorizer, `clientIdList` of `/status`); after a client is added there, `ensure_architect.py` is run again.
+
+## The peer door
+
+Another service of the backend may ask a route **as an account**, for that account, without a token: the door between subsystems (`aws_utils/lambda_door_util.py`, `peer_invoke`, as the services of `remote_service_util.py` have it). The first to use it is the share service of `_doc_page_asset`: a public link of a canvas is read and written there through it, as the owner of the drive (its contract: `@react-doc-apps/file-transfer/doc/link-contract.md#the-visitor-door`).
+
+```text
+the function of another service (its role may invoke this function: lambda:InvokeFunction)
+  -> invoke, RequestResponse, the event { kind: "peer", userId, method, path, args, timeZone?, clientInstanceId? }
+  -> lambda_function.peer_answer -> StorageService.request_peer(user_id, method, path, args, time_zone, client_instance_id)
+       -> the route                      the same ROUTE_DICT; none: -3; a public one (/status) answered as is
+       -> the account                    its profile row by its user id (user_identity_util.profile_get): none
+                                         -8 accountUnknown, not active -8 accountDisabled
+       -> no group, no MFA               nobody is signed in: the platform decides who reaches the door (a
+                                         role allowed to invoke the function), and the asking service has
+                                         checked the person it works for by its own rules
+       -> the client instance            the one the asking service names (the page it works for): the actor
+                                         of what the request changes; out of the grammar -1
+       -> the route as for a page; after it, the notifications as for a page
+  <- the answer itself, { code, message, data } (no http response around it)
+```
+
+What a service may do through it is what the account may do at the page door: the same routes, the same rules of an item, the same space and limits. Whoever may invoke the function may act as any account, so the permission to invoke it is given to the roles of the services that need it, and named in their own ensure scripts; this deployment grants nothing by itself.
 
 ## The table
 

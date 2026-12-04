@@ -232,7 +232,11 @@ class FlowEnvLocal(FlowEnv):
             id_random_make=id_generate,
             time_ms_get=lambda: int(time.time() * 1000) + self.clock_offset_ms,
             notify=self.notify,
+            user_by_id_get=lambda user_id: next((dict(one) for one in user_by_sub.values() if one["user_id"] == user_id), None),
         )
+
+    def user_id_of(self, user):
+        return self.user_by_sub[self.claims_by_user[user]["sub"]]["user_id"]
 
     def call(self, method, path, args=None, user="a", is_time_left=None, header_dict=None):
         args = json.loads(json.dumps(args if args is not None else {}))
@@ -294,12 +298,78 @@ def test_local():
     flow_local_attempt(env)
     flow_local_notify(env)
     flow_local_upload_parted(env)
+    flow_local_peer(env)
     test_local_door()
     step("local: a deployment without the notification channel, nor uploads in parts")
     env_plain = FlowEnvLocal(is_notify=False, upload_parted={"isEnabled": False})
     flow_status(env_plain)
     flow_notify(env_plain)
     flow_upload_parted(env_plain, {"place": {"space": SPACE, "partitionId": "w4zzzzzzzzz"}})
+
+
+def flow_local_peer(env):
+    """the peer door (doc_page_storage_impl.md#the-peer-door): a route of an
+    account asked by another service of the backend, without a token: the
+    account by its user id, no group asked, its writes told with the client
+    instance the asking service names. the event of the lambda answers the
+    answer itself."""
+    step("local: the peer door: a route of an account, by its user id")
+
+    def peer(user_id, method, path, args=None, client_instance_id="", time_zone=None):
+        status, answer = env.service.request_peer(user_id, method, path, json.loads(json.dumps(args or {})), time_zone, client_instance_id)
+        problem = envelope_problem_get(status, answer)
+        if problem:
+            raise TestFail(f"peer {method} {path}: not {{ code, message, data }}: {problem}: {answer}")
+        return status, answer
+
+    user_a = env.user_id_of("a")
+    status, answer = peer("", "GET", "/status")
+    check(status == 200 and answer["code"] == 0 and answer["data"]["service"] == "react-doc-storage", "GET /status at the peer door, without an account")
+    identity = {"space": "peer", "ownerRef": OWNER_REF, "ownerTypeId": OWNER_TYPE_ID, "partition": "real"}
+    status, answer = peer(user_a, "POST", "/partition/create", identity)
+    check(answer["code"] == 0 and answer["data"]["isCreated"] is True, "a partition made through the peer door, as the account a")
+    partition_id = answer["data"]["partition"]["partitionId"]
+    listed = ok(env, "GET", "/partition/list", {"space": "peer"})["partitionList"]
+    check([one["partitionId"] for one in listed] == [partition_id], "the page of the account a sees it: one account, two doors")
+    status, answer = peer(env.user_id_of("nogroup"), "GET", "/partition/list", {"space": "peer"})
+    check(answer["code"] == 0 and answer["data"]["partitionList"] == [], "no group is asked at the peer door; another account sees nothing of a's")
+    status, answer = peer("nobody0000000000", "GET", "/partition/list", {"space": "peer"})
+    check(status == 403 and answer["code"] == -8 and answer["data"]["reason"] == "accountUnknown", "an account the user table does not know: -8 accountUnknown")
+    status, answer = peer(env.user_id_of("disabled"), "GET", "/partition/list", {"space": "peer"})
+    check(status == 403 and answer["data"]["reason"] == "accountDisabled", "a disabled account: -8 accountDisabled")
+    status, answer = peer("", "GET", "/partition/list", {"space": "peer"})
+    check(status == 400 and answer["code"] == -1, "a route of an account without a user id: -1")
+    status, answer = peer(user_a, "GET", "/nothing")
+    check(status == 404 and answer["code"] == -3, "no such route: -3")
+    status, answer = peer(user_a, "POST", "/item/create", {"space": "peer", "partitionId": partition_id, "lang": "md", "text": "x"}, client_instance_id="NOT VALID")
+    check(status == 400 and answer["code"] == -1, "a client instance out of the grammar: -1")
+    status, answer = peer(user_a, "GET", "/partition/list", {"space": "peer"}, time_zone="+9")
+    check(status == 400 and answer["code"] == -1, "a time zone out of the grammar: -1")
+
+    step("local: the peer door: a write is told with the client instance the asking service names")
+    channel = env.channel_open(ok(env, "POST", "/notify/ticket", {"space": "peer"})["ticket"])
+    status, answer = peer(user_a, "POST", "/item/create", {"space": "peer", "partitionId": partition_id, "lang": "md", "text": "from a peer"},
+                          client_instance_id=INSTANCE_A1, time_zone="+09")
+    check(answer["code"] == 0 and answer["data"]["item"]["timeCreated"].endswith("+09"), "an item made through the peer door, its time in the zone asked")
+    notification_list = notification_list_of(env.channel_wait(channel, 1, 0))
+    check(len(notification_list) == 1 and notification_list[0]["actor"] == {"userId": user_a, "clientInstanceId": INSTANCE_A1},
+          f"the channel of a's space is told, the actor the account and the client instance named: {notification_list}")
+    env.channel_close(channel)
+
+    step("local: the peer door: the event of the lambda")
+    import lambda_function
+
+    held = lambda_function._service
+    lambda_function._service = env.service
+    try:
+        answer = lambda_function.lambda_handler({"kind": "peer", "userId": user_a, "method": "GET", "path": "/partition/list", "args": {"space": "peer"}}, None)
+        check(answer.get("code") == 0 and len(answer["data"]["partitionList"]) == 1 and set(answer) <= {"code", "message", "data"},
+              "an event { kind: peer } is answered with the answer itself")
+        answer = lambda_function.lambda_handler({"kind": "peer", "userId": user_a, "method": "POST", "path": "/partition/create", "args": 5}, None)
+        check(answer.get("code") == -1, "args that are not a mapping: -1")
+    finally:
+        lambda_function._service = held
+    ok(env, "POST", "/space/delete", {"space": "peer", "isPurged": True})
 
 
 def flow_local_upload_parted(env):
