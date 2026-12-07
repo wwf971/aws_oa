@@ -27,13 +27,14 @@ _0_auth_cognito   the user pool, and    -> an auth provider object (aws-utils.au
 _doc_page_deploy  its api endpoint      -> a deployment service object   portal Deploy
 _doc_page_vault   its api endpoint      -> a vault service object        portal Vault
 _doc_page_code    its api endpoint      -> a code service object         portal Code
+_doc_page_service its api endpoint      -> an object of the subsystem    portal Services
 _doc_page_storage its api endpoint      -> a storage point (asset-storage.yaml), and a notebook
                                            whose partition Cloud the point holds
 documents: the center, one per service (its console as a block), the asset storage, the account
 ```
 
 - **The page opens with its Home** (`@react-doc/backend_remote/center`, the package `remote-center`): nobody signed in, the sign-in form stands in the page (registering and **Continue with Google** are steps of it); signed in, a block per service says what the account holds there and opens its portal, or says why the service does not serve the account. Which services, in which order, what relates one to the next and which numbers a block says are written into the entry of the home object by `page-create.mjs` (`HOME_SERVICE_LIST`).
-- **The portals are those of the packages of react-doc** (`@react-doc/backend_remote/center`, `deploy`, `vault`, `code`): the center writes no component. The way in of a target, a portal the type of the deployment service declares for every page, is hidden here (`PortalHiddenList`).
+- **The portals are those of the packages of react-doc** (`@react-doc/backend_remote/center`, `deploy`, `vault`, `code`, `service`): the center writes no component. The way in of a target, a portal the type of the deployment service declares for every page, is hidden here (`PortalHiddenList`).
 - **The asset storage** is the storage point `cloud` of the page: the storage service of `_doc_page_storage`, reached by the page as the person signed in. It is managed in the settings panel of the page (the storage points, the partitions bound to one, the space of the account), which the document **Asset storage** says. The notebook there is something to manage: its partition **Cloud** is kept at the point.
 - **The same page every time.** The ids of its objects are recorded in `config_gen.yaml` (`site_page`), so the addresses of its portals stay what they were.
 - **Who is served is not the page's to say.** Each service applies its access rules at every request (a role, with or without MFA: the section `access` of `/_doc_page_config`); an account that uses the storage also holds the role of the storage service (`doc-storage`). An account that registered is given the roles the sign-up policy names (`signUp.roleList` there), so what a new person can do right after signing in is decided in that one place.

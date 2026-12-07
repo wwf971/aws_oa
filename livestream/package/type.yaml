@@ -1,0 +1,31 @@
+# The types of the package "livestream" (@react-doc/main/doc_page_impl_type.md).
+#
+# livestream.studio: the channels an account holds at the livestream service its doc page relies
+# on. The object keeps nothing of the service: where the service is asked is said by the doc page
+# (.doc-page/service.yaml: a backend, and that the page relies on the service template), and every
+# account that opens the page has channels of its own there (doc/README.md#a-studio-in-a-doc-page).
+#
+#   metadata:
+#     livestream:
+#       template: livestream      optional: the name of the service template; "livestream" when absent
+typeList:
+  - id: livestream.studio
+    label: Livestream studio
+    description: "the channels an account holds at the livestream service its doc page relies on, each on air only while its owner says so"
+    icon: radio
+    partitionList:
+      - { id: main, label: Main, isDefault: true }
+    modeList:
+      - id: console
+        label: Console
+        description: "the channels of the account, and one channel as a studio: on air and off, the stream checked, how to send, who may watch"
+        comp: LivestreamConsole
+        category: edit
+        isDefault: true
+    portalList:
+      - id: studio
+        label: Livestream
+        description: "the channels of the account as an app of its own, every channel an address"
+        color: "#b0413e"
+        comp: LivestreamPortal
+        deviceList: [browser, desktop]

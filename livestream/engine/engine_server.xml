@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	The config of OvenMediaEngine on the machine of a session (../livestream_impl.md#the-engine), as a
+	template (../backend/livestream_engine.py: server_config_build):
+
+	  a mark in double braces      filled in with a value of the session; ICE_IP on the machine
+	                               itself, which is the only one that knows its public address
+	  a part between two comments  NAME_BEGIN and NAME_END: kept or left out whole
+	    LLHLS                      the channel hands out LL-HLS (its setting isLlhlsOn)
+	    VIDEO_BYPASS               the profile hands the picture out as it is sent
+	    VIDEO_ENCODE               the profile re-encodes it
+
+	Based on the config the image ships (v0.21.3), with only what a session uses kept:
+
+	  in    RTMP (straight to the machine), WebRTC by WHIP (through the edge)
+	  out   WebRTC (signalling through the edge, media over udp straight to the machine, a tcp
+	        relay for a viewer whose network lets no udp out), LL-HLS (through the edge)
+	  one application "app"; the stream name is the agent's to enforce
+	  who is let in: asked at the agent on this machine, for every sender and every viewer
+	  the REST api: for the agent only (its port is not opened by the security group)
+
+	Nothing here is TLS: the edge speaks https to browsers, and http to this machine.
+-->
+<Server version="8">
+	<Name>livestream-engine</Name>
+	<Type>origin</Type>
+	<IP>*</IP>
+	<PrivacyProtection>false</PrivacyProtection>
+
+	<Modules>
+		<HTTP2>
+			<Enable>true</Enable>
+		</HTTP2>
+		<!--LLHLS_BEGIN-->
+		<LLHLS>
+			<Enable>true</Enable>
+		</LLHLS>
+		<!--LLHLS_END-->
+	</Modules>
+
+	<Bind>
+		<Managers>
+			<API>
+				<Port>{{PORT_API}}</Port>
+				<WorkerCount>1</WorkerCount>
+			</API>
+		</Managers>
+		<Providers>
+			<RTMP>
+				<Port>{{PORT_RTMP}}</Port>
+				<WorkerCount>1</WorkerCount>
+			</RTMP>
+			<WebRTC>
+				<Signalling>
+					<Port>{{PORT_SIGNALLING}}</Port>
+					<WorkerCount>1</WorkerCount>
+				</Signalling>
+				<IceCandidates>
+					<IceCandidate>{{ICE_IP}}:{{ICE_UDP}}/udp</IceCandidate>
+					<TcpRelay>{{ICE_IP}}:{{PORT_ICE_TCP_RELAY}}</TcpRelay>
+					<TcpRelayForce>false</TcpRelayForce>
+					<TcpRelayWorkerCount>1</TcpRelayWorkerCount>
+				</IceCandidates>
+			</WebRTC>
+		</Providers>
+		<Publishers>
+			<!--LLHLS_BEGIN-->
+			<LLHLS>
+				<Port>{{PORT_SIGNALLING}}</Port>
+				<WorkerCount>1</WorkerCount>
+			</LLHLS>
+			<!--LLHLS_END-->
+			<WebRTC>
+				<Signalling>
+					<Port>{{PORT_SIGNALLING}}</Port>
+					<WorkerCount>1</WorkerCount>
+				</Signalling>
+				<IceCandidates>
+					<IceCandidate>{{ICE_IP}}:{{ICE_UDP}}/udp</IceCandidate>
+					<TcpRelay>{{ICE_IP}}:{{PORT_ICE_TCP_RELAY}}</TcpRelay>
+					<TcpRelayForce>false</TcpRelayForce>
+					<TcpRelayWorkerCount>1</TcpRelayWorkerCount>
+				</IceCandidates>
+			</WebRTC>
+		</Publishers>
+	</Bind>
+
+	<Managers>
+		<Host>
+			<Names>
+				<Name>*</Name>
+			</Names>
+		</Host>
+		<API>
+			<AccessToken>{{API_TOKEN}}</AccessToken>
+		</API>
+	</Managers>
+
+	<Defaults>
+		<CrossDomains>
+			<Url>*</Url>
+		</CrossDomains>
+	</Defaults>
+
+	<VirtualHosts>
+		<VirtualHost>
+			<Name>default</Name>
+			<Distribution>livestream</Distribution>
+			<Host>
+				<Names>
+					<Name>*</Name>
+				</Names>
+			</Host>
+
+			<AdmissionWebhooks>
+				<ControlServerUrl>{{ADMISSION_URL}}</ControlServerUrl>
+				<SecretKey>{{ADMISSION_SECRET}}</SecretKey>
+				<Timeout>3000</Timeout>
+				<Enables>
+					<Providers>rtmp,webrtc</Providers>
+					<Publishers>{{ADMISSION_PUBLISHERS}}</Publishers>
+				</Enables>
+			</AdmissionWebhooks>
+
+			<Applications>
+				<Application>
+					<Name>app</Name>
+					<Type>live</Type>
+					<OutputProfiles>
+						<Decodes>
+							<ThreadCount>2</ThreadCount>
+							<OnlyKeyframes>false</OnlyKeyframes>
+						</Decodes>
+						<OutputProfile>
+							<Name>{{PROFILE_NAME}}</Name>
+							<OutputStreamName>${OriginStreamName}</OutputStreamName>
+							<!--LLHLS_BEGIN-->
+							<!--
+								The playlist of LL-HLS, at the file name of the default one (llhls.m3u8), which
+								the publisher below does not make. It names its chunk lists by paths relative to
+								itself (depth 0): the edge serves the engine below a path of its own
+								(/e/{serviceId}/), where an address from the root would lead elsewhere.
+							-->
+							<Playlist>
+								<Name>llhls</Name>
+								<FileName>llhls</FileName>
+								<Options>
+									<HLSChunklistPathDepth>0</HLSChunklistPathDepth>
+								</Options>
+								<Rendition>
+									<Name>main</Name>
+									<Video>main_video</Video>
+									<Audio>aac_audio</Audio>
+								</Rendition>
+							</Playlist>
+							<!--LLHLS_END-->
+							<Encodes>
+								<!--VIDEO_BYPASS_BEGIN-->
+								<Video>
+									<Name>main_video</Name>
+									<Bypass>true</Bypass>
+								</Video>
+								<!--VIDEO_BYPASS_END-->
+								<!--VIDEO_ENCODE_BEGIN-->
+								<Video>
+									<Name>main_video</Name>
+									<Codec>h264</Codec>
+									<Bitrate>{{VIDEO_BITRATE}}</Bitrate>
+									<Width>{{VIDEO_WIDTH}}</Width>
+									<Height>{{VIDEO_HEIGHT}}</Height>
+									<Framerate>{{VIDEO_FRAMERATE}}</Framerate>
+									<KeyFrameInterval>{{VIDEO_FRAMERATE}}</KeyFrameInterval>
+									<BFrames>0</BFrames>
+									<Preset>faster</Preset>
+								</Video>
+								<!--VIDEO_ENCODE_END-->
+								<!--LLHLS_BEGIN-->
+								<Audio>
+									<Name>aac_audio</Name>
+									<Codec>aac</Codec>
+									<Bitrate>128000</Bitrate>
+									<Samplerate>48000</Samplerate>
+									<Channel>2</Channel>
+									<BypassIfMatch>
+										<Codec>eq</Codec>
+									</BypassIfMatch>
+								</Audio>
+								<!--LLHLS_END-->
+								<Audio>
+									<Name>opus_audio</Name>
+									<Codec>opus</Codec>
+									<Bitrate>128000</Bitrate>
+									<Samplerate>48000</Samplerate>
+									<Channel>2</Channel>
+									<BypassIfMatch>
+										<Codec>eq</Codec>
+									</BypassIfMatch>
+								</Audio>
+							</Encodes>
+						</OutputProfile>
+					</OutputProfiles>
+					<Providers>
+						<RTMP />
+						<WebRTC>
+							<Timeout>30000</Timeout>
+							<CrossDomains>
+								<Url>*</Url>
+							</CrossDomains>
+						</WebRTC>
+					</Providers>
+					<Publishers>
+						<AppWorkerCount>1</AppWorkerCount>
+						<StreamWorkerCount>8</StreamWorkerCount>
+						<WebRTC>
+							<Timeout>30000</Timeout>
+							<Rtx>false</Rtx>
+							<Ulpfec>false</Ulpfec>
+							<JitterBuffer>false</JitterBuffer>
+							<CreateDefaultPlaylist>true</CreateDefaultPlaylist>
+						</WebRTC>
+						<!--LLHLS_BEGIN-->
+						<LLHLS>
+							<ChunkDuration>0.5</ChunkDuration>
+							<PartHoldBack>1.5</PartHoldBack>
+							<SegmentDuration>6</SegmentDuration>
+							<SegmentCount>10</SegmentCount>
+							<CrossDomains>
+								<Url>*</Url>
+							</CrossDomains>
+							<CreateDefaultPlaylist>false</CreateDefaultPlaylist>
+						</LLHLS>
+						<!--LLHLS_END-->
+					</Publishers>
+				</Application>
+			</Applications>
+		</VirtualHost>
+	</VirtualHosts>
+</Server>

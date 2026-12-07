@@ -1,0 +1,240 @@
+/* What only the console of the livestream draws: the body of a channel that scrolls under its
+   head, the line of what is on air, the monitor (its picture, its meter), and a fact row whose
+   value has something to act on it. Everything else is the shared classes of the page
+   (.doc-console…, .doc-fact…, .doc-status, .doc-button, .doc-note): console.css, fact.css,
+   text.css, button.css. One face throughout, the page's; figures are tabular. */
+
+/* ---------- a channel: its head stays, the rest scrolls ---------- */
+
+.livestream-channel-head .doc-console-title {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+/* what the head says of the air: one line of one height, on air and off, so nothing below moves */
+.livestream-air-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  min-height: 28px;
+}
+
+.livestream-air-fact {
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.livestream-air-figure {
+  display: inline-block;
+  min-width: 3.2em;
+  color: var(--color-fd-foreground);
+  font-size: 0.86rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.livestream-channel-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  gap: 10px;
+  min-height: 0;
+  padding: 2px 4px 24px 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  /* what stands in it lays itself out by the width it has here (a block of a document, a phone) */
+  container-type: inline-size;
+}
+
+/* what stands in the body keeps its own height: the body scrolls, nothing in it shrinks */
+.livestream-channel-body > * {
+  flex: none;
+}
+
+/* a section after another: a little air above its head */
+.livestream-channel-body > .doc-console-section,
+.livestream-channel-body > [data-part="monitor"] {
+  margin-top: 10px;
+}
+
+/* where a part of the place begins (a tile of the way scrolls to it): it takes no room itself */
+.livestream-channel-body > [data-part]:empty {
+  height: 0;
+  margin-bottom: -10px;
+}
+
+/* ---------- a fact row with something after its value (a copy button, a control) ---------- */
+
+.livestream-fact {
+  align-items: center;
+  min-height: 30px;
+}
+
+.livestream-fact-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 1 auto;
+  gap: 8px;
+  min-width: 0;
+}
+
+.livestream-fact-act > .doc-button {
+  flex: none;
+}
+
+/* what a setting says of itself, under its row */
+.livestream-setting-says {
+  min-height: 1.1rem;
+  padding-bottom: 4px;
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.72rem;
+  text-align: right;
+}
+
+.livestream-setting-says[data-error] {
+  color: var(--doc-tone-error);
+}
+
+/* ---------- the monitor: a picture of one size, the numbers beside it ---------- */
+
+.livestream-monitor {
+  display: grid;
+  grid-template-columns: minmax(0, 560px) minmax(220px, 1fr);
+  align-items: start;
+  flex: none;
+  gap: 8px 24px;
+}
+
+.livestream-monitor-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.livestream-monitor-picture {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  background: #0d0f12;
+  overflow: hidden;
+}
+
+.livestream-monitor-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #0d0f12;
+}
+
+/* what the picture says while nothing plays in it: in its middle, over the dark */
+.livestream-monitor-says {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 16px 24px;
+  color: #b8c0cc;
+  font-size: 0.78rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.livestream-monitor-says > .doc-button {
+  margin-top: 8px;
+}
+
+.livestream-monitor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  color: #f1f3f5;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.livestream-monitor-live {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 1px 8px;
+  border-radius: 4px;
+  background: #c0392b;
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* the level of the sound that arrives: seen while the monitor is muted too */
+.livestream-monitor-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.livestream-monitor-meter-label {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.74rem;
+}
+
+.livestream-monitor-meter-track {
+  position: relative;
+  flex: 1 1 0;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-fd-foreground) 14%, transparent);
+  overflow: hidden;
+}
+
+.livestream-monitor-meter-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: var(--doc-tone-ok);
+  transition: width 0.25s linear;
+}
+
+.livestream-monitor-act {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+}
+
+/* why the test signal is not sent, or that it is: its line is always there */
+.livestream-monitor-reason {
+  min-height: 1.1rem;
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.72rem;
+}
+
+.livestream-monitor-reason[data-error] {
+  color: var(--doc-tone-error);
+}
+
+/* a narrow place (a phone, a narrow block): the numbers under the picture */
+@container (max-width: 760px) {
+  .livestream-monitor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* the title of a section stays on one line in a narrow place: what it says gives way */
+.livestream-channel-body .doc-console-section-title {
+  flex: none;
+  white-space: nowrap;
+}

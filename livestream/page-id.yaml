@@ -1,0 +1,8 @@
+# The ids of the objects of the doc pages of the livestream (script-page/livestream-page.mjs),
+# written by the first page made and used by every page made after: the address of the portal
+# (…?portal=frontend:{studioObjectId}/studio), and what a deployment of the product shows, name the
+# studio by its id. No data is filed under them (every account has its channels at the service
+# subsystem, under its own user id). Kept in git: an id is no secret.
+productPage:
+  accountObjectId: w7bqz8i4xve
+  studioObjectId: w7bqz8kbtg3

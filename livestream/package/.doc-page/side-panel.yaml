@@ -1,0 +1,8 @@
+# The side panel of the package's doc page.
+sidePanelById:
+  main:
+    tree:
+      - doc: ~livestream/doc/README.md
+        text: livestream
+      - doc: ~livestream/doc/console.md
+        text: Console (this machine)

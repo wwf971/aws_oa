@@ -1,0 +1,123 @@
+# livestream config, example layer. authentic values go to config.0.yaml
+# (git-ignored). account-level config (aws credentials, region) lives in
+# /config/config.yaml + config.0.yaml.
+# the backend service subsystem the template is registered at, the user pool and the user
+# table are not configured here: they are read from the config_gen.yaml of
+# /_doc_page_service and /_0_auth_cognito.
+# what the service is for: livestream_req.md; how it is built: livestream_impl.md.
+
+# unified name prefix of all aws resource instances of THIS sub-project (table,
+# function, roles, schedule group, security groups, the edge). resource names
+# terminate it with the '--' separator: {prefix}--{resource-name}
+# (/doc/aws_oa.md#sub-project-namespace), so '--' must not occur inside the
+# prefix itself. a bucket name is unique across ALL aws accounts and holds
+# lowercase letters, digits and hyphens only, so the prefix does too.
+# style: {user alias}-{year}-{sub-project name}.
+name_prefix: alice123-2026-livestream
+
+livestream:
+  # the name of the service template registered at the subsystem: how a doc page
+  # says what it relies on (.doc-page/service.yaml: requireList)
+  template_name: livestream
+
+  # who may make a channel, as the template is FIRST registered. afterwards it
+  # is the subsystem's to keep and to change (its route template/use/set):
+  # service_register.py never overwrites it
+  use:
+    # none | account | member
+    audience: member
+    # audience member: the accounts listed, or holding a role listed
+    name_list: []
+    role_list:
+      - product-livestream
+    # how many channels one account may hold
+    instance_count_max: 3
+
+  limit:
+    # how many watch links one channel has
+    link_count_max: 20
+    # how many ended sessions one channel keeps: the oldest are dropped
+    session_keep_max: 100
+    # the longest a session may be planned for, extensions included
+    session_minute_max: 480
+    # wrong passcodes of one watch link before it is closed for a while
+    passcode_fail_max: 10
+    passcode_lock_minute: 10
+
+  session:
+    # what a new channel has as its settings (its instance config)
+    duration_minute_default: 120
+    idle_stop_minute_default: 15
+    # an engine that did not report within this long is ended as failed
+    boot_timeout_minute: 10
+    # how often the agent of an engine reports
+    report_interval_sec: 10
+    # an engine whose last report is older than this is looked up at ec2
+    report_stale_sec: 60
+    # how long a token of the preview of the console holds (the console asks again)
+    preview_token_minute: 10
+
+  engine:
+    # the docker image of OvenMediaEngine (it has linux/arm64 and linux/amd64)
+    image: airensoft/ovenmediaengine:v0.21.3
+    # where an engine may run. a channel chooses one; the first is what a new
+    # channel has. the security group of the engines is ensured in each
+    region_list:
+      - ap-northeast-1
+      - us-east-1
+    # the machine image: a public ssm parameter naming an image of amazon linux 2023
+    # for the architecture of the instance types below, read when an engine is
+    # started. the image ECS runs on has docker in it, which saves the boot about a
+    # minute; the plain one works too (the boot installs docker):
+    # /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    image_parameter: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
+    # what a channel may choose as its profile: the machine and what the engine
+    # does to the picture. price_per_hour_usd is what the console shows as
+    # "about", per region; a region not listed shows the first
+    profile_by_name:
+      passthrough:
+        label: Passthrough
+        says: the picture as it is sent; the sound to Opus and AAC
+        instance_type: t4g.small
+        price_per_hour_usd: { ap-northeast-1: 0.0216, us-east-1: 0.0168 }
+      transcode-720p:
+        label: 720p
+        says: re-encoded to 1280x720, 30 frames, no B-frames; for a sender that cannot be set up
+        instance_type: c7g.large
+        price_per_hour_usd: { ap-northeast-1: 0.0912, us-east-1: 0.0725 }
+        video: { width: 1280, height: 720, bitrate: 2500000, framerate: 30 }
+    profile_default: passthrough
+    # the ports of the engine on the machine. signalling also serves WHIP and
+    # LL-HLS, and is what the edge connects to; rtmp is reached straight;
+    # ice_udp carries the media of WebRTC; ice_tcp_relay is for a viewer whose
+    # network lets no udp out. api and admission are bound to the machine itself
+    port:
+      signalling: 3333
+      rtmp: 1935
+      ice_udp_from: 10000
+      ice_udp_to: 10004
+      ice_tcp_relay: 3478
+      api: 8081
+      admission: 8090
+    # debugging only: a key pair of ec2 and the addresses allowed to ssh in.
+    # empty: no ssh at all (the machine is read by its console output)
+    ssh:
+      key_name: ""
+      cidr: ""
+
+  edge:
+    # the price class of the cloudfront distribution. every class includes
+    # north america + europe; PriceClass_200 is the cheapest one that adds asia
+    price_class: PriceClass_200
+
+  lambda:
+    # the provider function: answers the subsystem within what a page waits
+    provider:
+      runtime: python3.12
+      memory_mb: 512
+      timeout_sec: 60
+
+  # the console: a react-doc package, and the doc page a product is made of
+  frontend:
+    # the react-doc checkout that makes and builds pages, relative to this folder
+    react_doc_dir: ../../react-doc

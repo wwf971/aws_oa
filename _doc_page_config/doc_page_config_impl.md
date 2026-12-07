@@ -35,7 +35,7 @@ doc_page_config:
           wayList: [password, google]
           allowList: ["@example.org"]
           roleList: [product-cv, doc-storage]   # the role of the product, and what its pages need
-    access:                       # read by /_doc_page_code, /_doc_page_vault, /_doc_page_deploy
+    access:                       # read by /_doc_page_code, /_doc_page_vault, /_doc_page_deploy, /_doc_page_service
       serviceByName:
         vault:
           use:
@@ -85,7 +85,7 @@ A service is told of the table by **its own** ensure script, which reads `config
 | --- | --- | --- |
 | `_0_auth_cognito` (the pool trigger of its account service, `GET /status`, `POST /me/policy/take`) | `signUp` | lets an address register or refuses it, under the general policy or a named one; gives a new account its roles, and an account that takes a named policy the roles of that one; says what a page offers |
 | `_doc_page_deploy` (the check of a product) | `signUp.policyByName` | says which named policies there are and which roles each gives, so a console picks among them and says when the policy of a way in does not give the role of its product. It applies none |
-| `_doc_page_code`, `_doc_page_vault`, `_doc_page_deploy` (the frame of a service) | `access.serviceByName.{code\|vault\|deploy}` | serves an account or refuses it, at every request; says its rules in `GET /status` |
+| `_doc_page_code`, `_doc_page_vault`, `_doc_page_deploy`, `_doc_page_service` (the frame of a service) | `access.serviceByName.{code\|vault\|deploy\|service}` | serves an account or refuses it, at every request; says its rules in `GET /status` |
 
 ## Test
 

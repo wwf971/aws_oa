@@ -1,0 +1,31 @@
+itemId: w7bqbhwmdas
+name: ""
+lang: yaml
+contentType: text/yaml
+fileExt: yaml
+owner:
+  ref: frontend:w7bqbhwm5cx
+  role: entry
+versionIdHead: w7bqbhwme1o
+isDeleted: false
+isLocked: false
+timeCreated: 20261207_04461212+09
+versionList:
+  - versionId: w7bqbhwme1o
+    versionIdPrevList: []
+    time: 20261207_04461212+09
+    note: the entry of the frontend object Studio of this machine
+    size: 240
+    hash: 1228234e14406a8a765c7ccef3ee89ca2aba5f22
+    isLocked: false
+    dependencyList: []
+eventList:
+  - eventType: create
+    time: 20261207_04461212+09
+    versionId: w7bqbhwme1o
+  - eventType: updateInPlace
+    time: 20261207_04484138+09
+    versionId: w7bqbhwme1o
+  - eventType: updateInPlace
+    time: 20261207_04535424+09
+    versionId: w7bqbhwme1o

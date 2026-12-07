@@ -8,3 +8,8 @@ PyYAML>=6.0
 dulwich==0.22.4
 # only the scripts of _2_local_es
 elasticsearch>=8,<9
+# only the scripts of livestream that write the key value store of its edge from this machine
+# (engine_check.py, check scripts): its requests are signed with sigv4a, for which botocore wants
+# awscrt; where awscrt has no build for the python of the scripts, backend/livestream_edge.py signs
+# with this instead. the provider lambda carries awscrt and needs neither line
+cryptography>=41

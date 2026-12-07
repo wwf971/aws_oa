@@ -1,0 +1,6 @@
+# The portal of a livestream studio: the console in the whole window
+# (@react-doc/main/doc_page_impl_portal.md).
+compList:
+  - tagName: LivestreamPortal
+    entry: ./livestream-portal-comp.js
+    export: LivestreamPortalDefine

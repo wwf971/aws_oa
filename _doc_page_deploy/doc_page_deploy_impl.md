@@ -28,6 +28,8 @@ _doc_page_deploy/
   product_cv_make.py       a product start to end: the CV workspace placed as an application with ways in of its own
   product_zene_make.py     zene with versions: pushed by react-doc remote push with a key, a template, a product
   product_transfer_make.py the board Transfer of file-transfer, as zene: its page made here, pushed, a template, a product
+  product_livestream_make.py  the console of /livestream, the same way: its page names the backend service subsystem and what it relies on
+  product_page_util.py     what the two share: a product whose page is made here, pushed with a key, built and placed
                            at a version, upgraded
   test.py                  the service tested on this machine, without aws
   deploy_store_local.py    the service over stand-ins, with the code and vault services beside it
@@ -90,6 +92,7 @@ python3 product_zene_make.py make --user-id U                # its workspace, te
 python3 product_zene_make.py upgrade --user-id U             # the product brought to the latest version
 python3 product_transfer_make.py push --user-id U            # the page Transfer made here and pushed as its next version
 python3 product_transfer_make.py make --user-id U            # its workspace, template, deployment, product: placed (upgrade, remove)
+python3 product_livestream_make.py push --user-id U          # the console of the livestream, the same commands (make, upgrade, remove, prune)
 python3 test.py                        # the service on this machine, without aws (local, edge; `build`: a real build)
 python3 local_serve.py --seed          # the three services on this machine (45203, 45198, 45199)
 node script-page/site-dev.mjs          # the page of the deployment served on this machine (port 45204)
@@ -167,6 +170,8 @@ What they are: `@react-doc/backend_remote/version/doc/README.md`. In `backend/de
 - **Local test**: `test.py version` (part of the default run): pins set and refused, a build that reads version 1 whatever was written since, a mount the pin does not name, a product at a version, an upgrade carried to its placement, an upgrade whose build is canceled.
 - **`product_zene_make.py`** walks it on the deployed backend (`@react-doc/backend_remote/version/doc/README.md#a-walk-through-zene`): `push` makes a key that pushes the doc page Zene only (one day), hands it to `react-doc remote push` in its environment (the key door of the deployed vault service, through API Gateway) and revokes it; `make` and `upgrade` as above, with a builder of this machine.
 - **`product_transfer_make.py`** does the same for the board Transfer of the package file-transfer (`@react-doc-apps/file-transfer/doc/README.md#the-product-transfer`), with two differences: the page is MADE on this machine by the package's `script-page/transfer-page.mjs` in a folder of the system's temporary place (outside any git work tree: the command line pushes what git would track, and `generated/` is ignored), and the builder finds the package by its name in `generated/package-link/`, a link named `asset-service` to the package folder `react-doc-apps/file-transfer`, as the config of `/_doc_page_asset` names it (`share.frontend.package_dir`; the folder of a package is looked for under its name). The page is made with the backend `/_doc_page_asset/page_backend.py` writes, and the ids of its objects are kept in `page-id.yaml` of the package (`transferPage`). Role `product-transfer`, sign-up policy `transfer`, entry the portal `frontend:{drive}/transfer`.
+- **`product_page_util.py`** is what a product of that kind is made with, written once: a script says what its product is (`ProductPage`: the names of its doc page, workspace, template, deployment and product, its role, its sign-up policy and ways in, the packages the builder finds by links, how its page is made, where the id of its portal is kept) and calls `main`. `product_transfer_make.py` and `product_livestream_make.py` are such scripts. A product is rebuilt with `upgrade` also when its doc page has no new version: what changed may be a package the builder brings.
+- **`product_livestream_make.py`** places the console of the livestream (`/livestream/livestream_impl.md`). Its page holds no address of the livestream: `.doc-page/service.yaml` names the backend service subsystem of the deployment and the template the page relies on (`@react-doc/backend_remote/service/doc/README.md#how-a-doc-page-relies-on-a-service`). Its packages lie outside react-doc's `package/` folder, so the builder is handed a folder of links (`generated/package-link-livestream/`): `livestream` and `remote-service` (the kit of the consoles comes with `remote-service`, which names the folder beside it).
 
 ## The builder
 

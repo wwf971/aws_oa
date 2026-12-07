@@ -1,0 +1,22 @@
+# The config of the package "livestream" (@react-doc/main/doc_page_impl_package.md). Its name and
+# place are fixed: doc-package.yaml at the root of the package. Every key is required.
+# The package is the page side of the livestream of this repository (../livestream_impl.md): the
+# console a person works their channels from, as a mode of a frontend object and as a portal. The
+# service itself is asked through the backend service subsystem a doc page names
+# (@react-doc/backend_remote/service/doc/README.md): nothing here says where it runs.
+name: livestream
+description: "The console of the livestream: channels to stream to from OBS or a browser, each on air only while its owner says so, watched and checked where it was started"
+# the packages this one needs, by name:
+#   cloud-dev-vis   the path bar a console walks its places with (react-doc's package/ folder)
+#   aws-utils       the auth kind the account of a page signs in with (react-doc's package/ folder)
+#   remote-service  the client of the backend service subsystem, and the service backend type a doc page names
+#                   it by. it brings remote-console with it (what the consoles of the remote backend
+#                   share: the frame, the table, the dialogs), which the modules here import as
+#                   @react-doc-package/remote-console/…
+# remote-service and remote-console lie in react-doc's backend_remote/ folder, not in its package/
+# folder: a page that names this package gives a folder of packages holding remote-service
+# (--package-dir; script-page/package-link.mjs makes one of links, a product: the links of its build)
+packageDependList:
+  - { name: cloud-dev-vis }
+  - { name: aws-utils }
+  - { name: remote-service }

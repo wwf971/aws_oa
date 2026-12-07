@@ -8,12 +8,13 @@
 //   the portal Deploy    environments, deployments, builds, targets, who sees each, addresses
 //   the portal Vault     vaults, doc pages (with their archive and trash), workspaces, snapshots
 //   the portal Code      repositories, commits, parses, libraries
-//   documents            the same three consoles as blocks, the asset storage of the page (a
+//   the portal Services  the service templates the account may use, its instances of them
+//   documents            the same consoles as blocks, the asset storage of the page (a
 //                        notebook kept at the storage service), the account of the person
 //
 // The values come from the config_gen.yaml the ensure scripts of the backends wrote (the user pool
-// of _0_auth_cognito, the apis of _doc_page_deploy, _doc_page_vault, _doc_page_code and
-// _doc_page_storage). The page is made when it is needed and removed after, under generated/ of
+// of _0_auth_cognito, the apis of _doc_page_deploy, _doc_page_vault, _doc_page_code,
+// _doc_page_service and _doc_page_storage). The page is made when it is needed and removed after, under generated/ of
 // this sub-project, which git ignores (/aws_utils/site_util.py builds it in
 // generated/run-*/site-page; site-dev.mjs serves generated/site-page while it runs). It is the same
 // page every time: its objects are made with the ids recorded in config_gen.yaml (site_page), which
@@ -40,14 +41,16 @@ const TYPE_CENTER = 'remote-center.center';
 const PACKAGE_DIR_CENTER = 'backend_remote/center';
 const PORTAL_NAME_HOME = 'home';
 const PORTAL_NAME_SERVICE = 'manage';
-// the three services: where each is reached, the package bringing its portal, its object
+// the services: where each is reached, the package bringing its portal, its object
 const SERVICE_LIST = [
 	{ key: 'deploy', sub: '_doc_page_deploy', configKey: 'doc_page_deploy', packageDir: 'backend_remote/deploy', type: 'remote-deploy.service', metadataKey: 'remoteDeploy', name: 'Deploy', doc: 'deploy.md', docText: 'Deployments', description: 'the deployment service: environments, deployments, builds, targets and their addresses' },
 	{ key: 'vault', sub: '_doc_page_vault', configKey: 'doc_page_vault', packageDir: 'backend_remote/vault', type: 'remote-vault.service', metadataKey: 'remoteVault', name: 'Vault', doc: 'vault.md', docText: 'Vaults and doc pages', description: 'the vault service: vaults of doc pages and workspaces, their files and snapshots' },
 	{ key: 'code', sub: '_doc_page_code', configKey: 'doc_page_code', packageDir: 'backend_remote/code', type: 'remote-code.service', metadataKey: 'remoteCode', name: 'Code', doc: 'code.md', docText: 'Code', description: 'the code service: git repositories, commits, parses and libraries' },
+	{ key: 'service', sub: '_doc_page_service', configKey: 'doc_page_service', packageDir: 'backend_remote/service', type: 'remote-service.service', metadataKey: 'remoteService', name: 'Services', doc: 'service.md', docText: 'Services', description: 'the backend service subsystem: the service templates registered at this backend, and the instances the account holds of them' },
 ];
 // what the home says of each service, in the order a person meets them: what a page shows first,
-// then where it is placed, then what it is built from. relation: how one relates to the next.
+// then where it is placed, then what it is built from, then what runs for it. relation: how one
+// relates to the next.
 // factList: what of GET /account of the service a block says
 const HOME_SERVICE_LIST = [
 	{
@@ -62,8 +65,13 @@ const HOME_SERVICE_LIST = [
 	},
 	{
 		key: 'code', label: 'Code', says: 'What a page is built from: git repositories, commits, parses, libraries.',
-		relation: '',
+		relation: 'a page may rely on services, which the backend service subsystem keeps',
 		factList: [{ key: 'repoCount', label: 'Repositories' }, { key: 'commitCount', label: 'Commits' }, { key: 'libraryCount', label: 'Libraries' }, { key: 'size', label: 'Size', format: 'size' }],
+	},
+	{
+		key: 'service', label: 'Services', says: 'What runs for a page: service templates registered at this backend (a livestream channel), and the instances of them that are yours. A page names the template it relies on, never where the service runs.',
+		relation: '',
+		factList: [{ key: 'instanceCount', label: 'Instances' }],
 	},
 ];
 const CONSOLE_HEIGHT = 640;
@@ -120,7 +128,7 @@ async function main() {
 		'  title: Management center',
 		'  titleShort: Center',
 		`  homeDoc: ~${alias}/README.md`,
-		'# the packages of the three services (each brings its portal and its console, and names the',
+		'# the packages of the services (each brings its portal and its console, and names the',
 		'# packages it needs itself); remote-center: the home the page opens with; aws-utils: the auth',
 		'# kind cognito, the storage type, the notebook',
 		'packageList:',
@@ -233,11 +241,13 @@ async function main() {
 			'  │ a deployment names a workspace',
 			'Deployments     the two put together           environments, deployments, builds,',
 			'                                               targets, who sees each, their addresses',
+			'Services        what runs for a page           service templates registered at the backend,',
+			'                                               the instances of them that are yours',
 			'Asset storage   what the objects of a page     partitions kept at the storage service',
 			'                keep outside its folders',
 			'```',
 			'',
-			'Each of the three services is a **portal** of this page, an app in the whole window: a block of the home opens it, and so does the switcher at the top left (**Home**, **Vault**, **Deploy**, **Code**). The same consoles stand in the documents listed at the left, as blocks.',
+			'Each of the services is a **portal** of this page, an app in the whole window: a block of the home opens it, and so does the switcher at the top left (**Home**, **Vault**, **Deploy**, **Code**, **Services**). The same consoles stand in the documents listed at the left, as blocks.',
 			'',
 			'## Who is served',
 			'',
@@ -256,6 +266,7 @@ async function main() {
 			deploy: 'A workspace of a vault, built under an environment and placed at targets. For each deployment: **who sees it** (anybody, anybody signed in, the people listed, only you), which is kept apart from who edits it (nobody at a static site: what it shows is edited in the vault); which portals it shows; its builds; where it is placed. **Addresses** lists every address the backend generated, of your targets and of the backend itself, and gives one a name of a domain.',
 			vault: 'Vaults, and in them doc pages and workspaces as folders of files, with snapshots. A doc page is filed in use, in the **archive** (kept, its files not changed) or in the **trash** (restored, or removed for good); it may be mounted by any number of workspaces.',
 			code: 'Git repositories added by their url, commits taken out of them, parses of what a commit declares, and the libraries an environment of a deployment chooses from.',
+			service: 'The backend services a page relies on: the service templates registered at this backend that the account may use (each says its apis, its settings, and whether an account may hold several instances), and the instances of them that are yours, each with its settings, its state and its health. A doc page names the template it relies on; the subsystem carries every call to the service that answers it.',
 		};
 		for (const service of SERVICE_LIST) {
 			fs.writeFileSync(path.join(dirOut, service.doc), [

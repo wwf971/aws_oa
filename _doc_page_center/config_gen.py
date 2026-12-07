@@ -22,6 +22,7 @@ SUB_NEEDED_LIST = [
     ("_doc_page_deploy", "doc_page_deploy"),
     ("_doc_page_vault", "doc_page_vault"),
     ("_doc_page_code", "doc_page_code"),
+    ("_doc_page_service", "doc_page_service"),
     ("_doc_page_storage", "doc_page_storage"),
 ]
 

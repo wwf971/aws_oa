@@ -1,0 +1,56 @@
+<!doctype html>
+<!--
+	The watch page of the livestream service: what a viewer opens with a watch link,
+	https://{edge}/watch/?c={serviceId}&l={linkId}. Static, no framework: watch.js asks the service
+	subsystem (config.json beside this file says where) whether the link lets in and what to play, and
+	plays it with the player of the package (livestream-player.js, placed beside this file).
+	@aws_oa/livestream/livestream_impl.md#the-watch-page-and-the-player
+-->
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="robots" content="noindex">
+	<meta name="referrer" content="no-referrer">
+	<title>Livestream</title>
+	<link rel="stylesheet" href="watch.css">
+</head>
+<body>
+	<main class="watch">
+		<header class="watch-head">
+			<div id="title" class="watch-title"></div>
+			<div id="state" class="watch-state" data-tone="plain">
+				<span class="watch-state-dot" aria-hidden="true"></span>
+				<span id="state-text"></span>
+			</div>
+		</header>
+
+		<div class="watch-stage">
+			<video id="picture" class="watch-picture" playsinline muted></video>
+
+			<!-- what stands over the picture while nothing plays: one line of what is, and the passcode when asked -->
+			<div id="veil" class="watch-veil">
+				<div class="watch-veil-box">
+					<div id="veil-text" class="watch-veil-text">Opening…</div>
+					<div id="veil-note" class="watch-veil-note"></div>
+					<form id="passcode-form" class="watch-passcode" hidden autocomplete="off">
+						<input id="passcode" class="watch-passcode-field" type="password" inputmode="text" placeholder="Passcode" aria-label="Passcode" maxlength="64">
+						<div id="passcode-enter" class="watch-action" role="button" tabindex="0">Enter</div>
+					</form>
+				</div>
+			</div>
+
+			<div id="unmute" class="watch-unmute" role="button" tabindex="0" hidden>
+				<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="m22 9-6 6M16 9l6 6"/></svg>
+				<span>Turn the sound on</span>
+			</div>
+		</div>
+
+		<footer class="watch-foot">
+			<div id="stat" class="watch-stat"></div>
+			<div class="watch-level" title="The level of the sound" aria-hidden="true"><div id="level" class="watch-level-bar"></div></div>
+		</footer>
+	</main>
+	<script type="module" src="watch.js"></script>
+</body>
+</html>

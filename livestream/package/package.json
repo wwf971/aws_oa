@@ -1,0 +1,9 @@
+{
+  "name": "livestream",
+  "private": true,
+  "type": "module",
+  "description": "A react-doc package (doc-package.yaml is its config); this file marks its .js modules as ES modules for node.",
+  "scripts": {
+    "test": "node --test comp-mdx/studio/livestream-format.test.js comp-mdx/studio/livestream-api.test.js comp-mdx/player/livestream-player.test.js"
+  }
+}

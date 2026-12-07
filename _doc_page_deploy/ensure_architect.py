@@ -118,6 +118,7 @@ ENDPOINT_SOURCE_LIST = [
     ("_doc_page_deploy", "doc_page_deploy", "Deployment"),
     ("_doc_page_vault", "doc_page_vault", "Vault"),
     ("_doc_page_code", "doc_page_code", "Code"),
+    ("_doc_page_service", "doc_page_service", "Backend service subsystem"),
     ("_doc_page_storage", "doc_page_storage", "Storage"),
     ("_doc_page_asset", "share", "Asset"),
     ("_0_auth_cognito", "account_service", "Account"),

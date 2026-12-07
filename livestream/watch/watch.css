@@ -1,0 +1,261 @@
+/* The watch page of the livestream service: a quiet player page. Dark, the picture in the middle,
+   one line of state above it, what the page asks of the viewer over the picture. One face (the
+   sans-serif of the system) for everything; figures in tabular digits. */
+
+:root {
+	--watch-back: #0d0e10;
+	--watch-stage: #000;
+	--watch-text: #e9e9ea;
+	--watch-text-muted: #9a9ca1;
+	--watch-line: #2a2c31;
+	--watch-accent: #4c8dff;
+	--watch-ok: #3fbf6f;
+	--watch-busy: #e0a53a;
+	--watch-error: #e5604f;
+	--watch-plain: #6d7078;
+	--watch-radius: 6px;
+	color-scheme: dark;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+html,
+body {
+	height: 100%;
+	margin: 0;
+}
+
+body {
+	background: var(--watch-back);
+	color: var(--watch-text);
+	font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans", sans-serif;
+	font-size: 14px;
+	line-height: 1.4;
+	font-variant-numeric: tabular-nums;
+}
+
+.watch {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	height: 100%;
+	max-width: 1280px;
+	margin: 0 auto;
+	padding: 14px 20px 12px;
+}
+
+/* --------------------------------------------------------------- the head */
+
+.watch-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	min-height: 24px;
+}
+
+.watch-title {
+	min-width: 0;
+	overflow: hidden;
+	font-size: 15px;
+	font-weight: 600;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.watch-state {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 7px;
+	color: var(--watch-text-muted);
+	white-space: nowrap;
+}
+
+.watch-state-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--watch-plain);
+}
+
+.watch-state[data-tone="ok"] .watch-state-dot {
+	background: var(--watch-ok);
+}
+
+.watch-state[data-tone="busy"] .watch-state-dot {
+	background: var(--watch-busy);
+}
+
+.watch-state[data-tone="error"] .watch-state-dot {
+	background: var(--watch-error);
+}
+
+/* -------------------------------------------------------------- the stage */
+
+.watch-stage {
+	position: relative;
+	flex: 1 1 0;
+	min-height: 0;
+	overflow: hidden;
+	border: 1px solid var(--watch-line);
+	border-radius: var(--watch-radius);
+	background: var(--watch-stage);
+}
+
+.watch-picture {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	background: var(--watch-stage);
+}
+
+.watch-veil {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: rgba(8, 9, 10, 0.86);
+}
+
+.watch-veil[hidden] {
+	display: none;
+}
+
+.watch-veil-box {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 8px;
+	max-width: 420px;
+	text-align: center;
+}
+
+.watch-veil-text {
+	font-size: 16px;
+	font-weight: 600;
+}
+
+.watch-veil-note {
+	min-height: 20px;
+	color: var(--watch-text-muted);
+}
+
+.watch-veil-note[data-tone="error"] {
+	color: var(--watch-error);
+}
+
+.watch-passcode {
+	display: flex;
+	gap: 8px;
+	margin-top: 6px;
+}
+
+.watch-passcode[hidden] {
+	display: none;
+}
+
+.watch-passcode-field {
+	width: 200px;
+	height: 34px;
+	padding: 0 10px;
+	border: 1px solid var(--watch-line);
+	border-radius: var(--watch-radius);
+	outline: none;
+	background: #16181b;
+	color: var(--watch-text);
+	font: inherit;
+}
+
+.watch-passcode-field:focus {
+	border-color: var(--watch-accent);
+}
+
+.watch-action,
+.watch-unmute {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	height: 34px;
+	padding: 0 14px;
+	border-radius: var(--watch-radius);
+	background: var(--watch-accent);
+	color: #fff;
+	font-weight: 600;
+	cursor: pointer;
+	user-select: none;
+}
+
+.watch-action:focus-visible,
+.watch-unmute:focus-visible {
+	outline: 2px solid #fff;
+	outline-offset: 2px;
+}
+
+.watch-action[aria-disabled="true"] {
+	opacity: 0.55;
+	cursor: default;
+}
+
+.watch-unmute {
+	position: absolute;
+	left: 14px;
+	bottom: 14px;
+	background: rgba(20, 22, 25, 0.88);
+	border: 1px solid var(--watch-line);
+	color: var(--watch-text);
+}
+
+.watch-unmute[hidden] {
+	display: none;
+}
+
+/* --------------------------------------------------------------- the foot */
+
+.watch-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	min-height: 20px;
+	color: var(--watch-text-muted);
+	font-size: 13px;
+}
+
+.watch-stat {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.watch-level {
+	flex: none;
+	width: 96px;
+	height: 4px;
+	overflow: hidden;
+	border-radius: 2px;
+	background: var(--watch-line);
+}
+
+.watch-level-bar {
+	width: 0;
+	height: 100%;
+	background: var(--watch-ok);
+	transition: width 0.25s linear;
+}
+
+@media (max-width: 640px) {
+	.watch {
+		padding: 10px 10px 8px;
+	}
+
+	.watch-passcode-field {
+		width: 150px;
+	}
+}

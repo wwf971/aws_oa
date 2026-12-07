@@ -2,10 +2,10 @@
 # config.0.yaml (git-ignored). account-level config (aws credentials, region)
 # lives in /config/config.yaml + config.0.yaml.
 # the center has no backend of its own: it is a doc page of react-doc that
-# brings the portals of the three services of the remote backend, the account
+# brings the portals of the services of the remote backend, the account
 # of the person and an asset storage together, and a site that hosts it. what
 # it names (the user pool, the apis) is read from the config_gen.yaml of
-# _0_auth_cognito, _doc_page_deploy, _doc_page_vault, _doc_page_code and
+# _0_auth_cognito, _doc_page_deploy, _doc_page_vault, _doc_page_code, _doc_page_service and
 # _doc_page_storage.
 # what it is for: doc_page_center_req.md; how it is built: doc_page_center_impl.md.
 

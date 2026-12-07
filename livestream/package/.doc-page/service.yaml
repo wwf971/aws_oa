@@ -1,0 +1,18 @@
+# The service backends of this doc page, and the service it relies on
+# (@react-doc/main/doc_page_impl_service_dashboard.md#service-backends-of-a-page).
+#
+# desk: the backend service subsystem run on this machine with the livestream registered in it, in memory,
+# with an engine that is none (launch-dev livestream-local: local_serve.py of @aws_oa/livestream).
+# It asks for no account, so the backend names no auth provider. A page placed in a cloud names the
+# subsystem of its backend the same way, with the auth provider whose session it is asked with
+# (script-page/livestream-page.mjs writes that file).
+backendList:
+  - id: desk
+    type: remote-service.subsystem
+    label: This machine
+    config: { url: "http://127.0.0.1:45211" }
+requireList:
+  - template: livestream
+    backend: desk
+    isRequired: true
+    note: the channels of the console (the studio object of this page)

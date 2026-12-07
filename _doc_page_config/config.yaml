@@ -101,3 +101,14 @@ doc_page_config:
             - { role: doc-page-manage, isMfaRequired: true }
           system:
             - { role: doc-page-manage, isMfaRequired: true }
+        # the backend service subsystem: the backend services a doc page relies on. any
+        # account signed in is served ("": the people of a product hold the
+        # role of that product, and no role of the consoles); what an account
+        # may do there is said per service template, by its audience and by
+        # the allowances of the account. who may use a template is changed by
+        # whoever runs the backend (level system)
+        service:
+          use:
+            - { role: "" }
+          system:
+            - { role: doc-page-manage, isMfaRequired: true }

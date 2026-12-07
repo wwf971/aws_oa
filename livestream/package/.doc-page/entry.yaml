@@ -1,0 +1,15 @@
+# The doc page of the package "livestream": it lets the package be read and launched
+# (react-doc dev <its folder> --package-dir <a folder holding remote-console and remote-service>;
+# launch-dev livestream does both), or listed in a workspace, beside being imported. Served alone it
+# is edited like any doc page; listed in a workspace or mounted it is read-only. Its components are
+# read from comp-mdx/ at its top.
+# design: @react-doc/main/doc_page_impl_package.md#a-package-as-a-doc-page
+docEntry:
+  title: "livestream: the console of the livestream"
+  titleShort: livestream
+  homeDoc: ~livestream/doc/README.md
+source:
+  file: ./source.yaml
+sidePanelById:
+  main:
+    file: ./side-panel.yaml

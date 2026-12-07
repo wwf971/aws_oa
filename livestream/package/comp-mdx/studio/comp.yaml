@@ -1,0 +1,6 @@
+# The console of the livestream: a mode of the frontend object livestream.studio (../../type.yaml),
+# drawn in a document by the entry component ObjectFrontend.
+compList:
+  - tagName: LivestreamConsole
+    entry: ./livestream-comp.js
+    export: LivestreamConsoleDefine

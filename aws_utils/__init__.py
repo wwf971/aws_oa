@@ -195,6 +195,13 @@ PATH_REMOTE_SERVICE_UTIL = Path(__file__).resolve().parent / "remote_service_uti
 # the keys of a service (what a program asks some routes with, as an account): used by the frame
 PATH_REMOTE_KEY_UTIL = Path(__file__).resolve().parent / "remote_key_util.py"
 PATH_LAMBDA_DOOR_UTIL = Path(__file__).resolve().parent / "lambda_door_util.py"
+# the frame of a provider of the backend service subsystem (/_doc_page_service): what turns an event of the
+# subsystem into a call of a service script. it imports service_define.py of react-doc by its top
+# level name, so only its path is named here, for the zip of a provider
+PATH_SERVICE_PROVIDER_UTIL = Path(__file__).resolve().parent / "service_provider_util.py"
+# something done once at a moment (a schedule of eventbridge scheduler made at run time). standalone,
+# zipped into lambdas; named by its path only, like the frame of a provider
+PATH_SCHEDULE_ONCE_UTIL = Path(__file__).resolve().parent / "schedule_once_util.py"
 # how a script asks a route at the maintenance door of a deployed service, and a
 # service of the backend one of another service (the door between subsystems)
 from aws_utils.lambda_door_util import maintain_invoke, peer_invoke

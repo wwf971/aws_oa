@@ -21,7 +21,7 @@ CONFIG_KEY = "doc_page_config"
 
 # the services of the remote backend an access rule can be about
 # (RemoteService.SERVICE_KEY of each)
-SERVICE_KEY_LIST = ["code", "vault", "deploy"]
+SERVICE_KEY_LIST = ["code", "vault", "deploy", "service"]
 
 # the sections there are: name -> what reads and checks its value (a mapping
 # out, ValueError for what is none). a section of another name is a typing

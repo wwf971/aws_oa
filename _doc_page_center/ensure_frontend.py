@@ -1,5 +1,5 @@
 # the site of the management center: its doc page (script-page/page-create.mjs:
-# the portals Deploy, Vault and Code, the account of the person, an asset
+# the portals Deploy, Vault, Code and Services, the account of the person, an asset
 # storage), built as one html file and served by a cloudfront distribution
 # from a private bucket.
 #

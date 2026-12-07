@@ -124,7 +124,7 @@ def local_config():
     config = config_load()
     section_by_name = section_by_name_read(config)
     check(set(section_by_name) == {SECTION_SIGN_UP, SECTION_ACCESS}, "it names the two sections, and both read")
-    check(set(section_by_name[SECTION_ACCESS]["serviceByName"]) == {"code", "vault", "deploy"}, "the access section says the three services")
+    check(set(section_by_name[SECTION_ACCESS]["serviceByName"]) == {"code", "vault", "deploy", "service"}, "the access section says the four services")
     broken = copy.deepcopy(config)
     broken[CONFIG_KEY]["section"]["acess"] = {}
     check(raises(lambda: section_by_name_read(broken), "no such section"), "a section that is none is refused, so nothing is written")
